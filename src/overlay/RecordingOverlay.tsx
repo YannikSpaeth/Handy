@@ -231,7 +231,12 @@ const RecordingOverlay: React.FC = () => {
     ) {
       return;
     }
-    const id = setInterval(() => setElapsed((e) => e + 1), 1000);
+    // Derive from a monotonic start time so a busy webview can't make it drift.
+    const startMs = performance.now();
+    const id = setInterval(() => {
+      const sec = Math.floor((performance.now() - startMs) / 1000);
+      setElapsed((prev) => (prev === sec ? prev : sec));
+    }, 250);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
 
