@@ -24,8 +24,8 @@
      the card's max footprint (--ov-work-w for compact, --ov-open-w for Live),
      since the card is anchored flush to the screen edge in CSS. Keep overlay.rs
      in sync when these change. */
-  --ov-rest-w: 172px; /* resting compact pill (minimal, recording) -- roomy enough
-                         for the English working label before the grow starts */
+  --ov-rest-w: 184px; /* resting compact pill (minimal, recording) -- roomy enough
+                         for the elapsed timer, waveform, and cancel button */
   --ov-pill-w: 184px; /* base width / Live pill before it opens or collapses */
   --ov-work-w: 216px; /* working pill (transcribing / polishing) -- wide enough to
                          center longer labels; shared by Live (collapsed) + minimal */
@@ -364,6 +364,21 @@
 .scard.open .stimer {
   opacity: 1;
 }
+.srec-timer {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--s-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity 180ms ease;
+}
+.srec-timer.ready {
+  opacity: 1;
+}
+.srec-timer.arming {
+  opacity: 0.45;
+}
 
 /* Waveform — reactive only after the first microphone callback. While arming,
    a muted travelling pulse acknowledges the shortcut without pretending that
@@ -375,6 +390,9 @@
   padding-right: 8px;
   height: 18px;
   flex: none;
+}
+.scard.compact .swave {
+  padding-right: 0;
 }
 .swave i {
   width: 4px;

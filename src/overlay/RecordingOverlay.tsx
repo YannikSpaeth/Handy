@@ -108,6 +108,7 @@ const RecordingOverlay: React.FC = () => {
         // them would overwrite that event and leave the overlay stuck arming.
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
+          setElapsed(0);
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
@@ -144,6 +145,7 @@ const RecordingOverlay: React.FC = () => {
         // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
         fadeTimerRef.current = setTimeout(() => {
+          setElapsed(0);
           setNotice(null);
           setStreamText({ committed: "", tentative: "" });
         }, OVERLAY_FADE_MS);
@@ -222,7 +224,13 @@ const RecordingOverlay: React.FC = () => {
 
   // Elapsed capture timer starts only once microphone samples are flowing.
   useEffect(() => {
-    if (state !== "streaming" || !isVisible || !captureReady) return;
+    if (
+      (state !== "recording" && state !== "streaming") ||
+      !isVisible ||
+      !captureReady
+    ) {
+      return;
+    }
     const id = setInterval(() => setElapsed((e) => e + 1), 1000);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
@@ -275,6 +283,12 @@ const RecordingOverlay: React.FC = () => {
   const fmtTime = (s: number) =>
     `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
+  const fmtRecordingTime = (s: number) => {
+    const mins = String(Math.floor(s / 60)).padStart(2, "0");
+    const secs = String(s % 60).padStart(2, "0");
+    return `${mins}:${secs}`;
+  };
+
   const transcribingLabel = modelLoading
     ? t("overlay.loadingModel")
     : t("overlay.transcribing");
@@ -310,12 +324,22 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
-  // dot (left) | waveform (center) | timer + cancel (right) — same structure for
-  // pill & panel, so the Live morph is a pure width change.
-  const listeningRow = (showTimer: boolean, showCancel: boolean) => (
+  // dot or timer (left) | waveform (center) | timer + cancel (right) — same
+  // structure for pill & panel, so the Live morph is a pure width change.
+  const listeningRow = (
+    showTimer: boolean,
+    showCancel: boolean,
+    showLeftTimer = false,
+  ) => (
     <div className="sbase">
       <div className="sbase-l">
-        <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
+        {showLeftTimer ? (
+          <span className={`srec-timer ${captureReady ? "ready" : "arming"}`}>
+            {fmtRecordingTime(elapsed)}
+          </span>
+        ) : (
+          <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
+        )}
       </div>
       {waveform}
       <div className="sbase-r">
@@ -451,7 +475,7 @@ const RecordingOverlay: React.FC = () => {
           ? noticeRow
           : working
             ? workingRow(workLabel, true)
-            : listeningRow(false, true)}
+            : listeningRow(false, true, true)}
       </div>
     </div>
   );
