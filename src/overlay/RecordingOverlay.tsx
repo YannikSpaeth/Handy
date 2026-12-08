@@ -83,6 +83,8 @@ const RecordingOverlay: React.FC = () => {
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  // Monotonic time the microphone became ready; null until then.
+  const recordingStartedAtRef = useRef<number | null>(null);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -109,6 +111,7 @@ const RecordingOverlay: React.FC = () => {
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
           setElapsed(0);
+          recordingStartedAtRef.current = null;
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
@@ -146,12 +149,14 @@ const RecordingOverlay: React.FC = () => {
         clearTimeout(fadeTimerRef.current);
         fadeTimerRef.current = setTimeout(() => {
           setElapsed(0);
+          recordingStartedAtRef.current = null;
           setNotice(null);
           setStreamText({ committed: "", tentative: "" });
         }, OVERLAY_FADE_MS);
       });
 
       const unlistenReady = await listen("recording-ready", () => {
+        recordingStartedAtRef.current = performance.now();
         setElapsed(0);
         setCaptureReady(true);
       });
@@ -232,11 +237,16 @@ const RecordingOverlay: React.FC = () => {
       return;
     }
     // Derive from a monotonic start time so a busy webview can't make it drift.
-    const startMs = performance.now();
-    const id = setInterval(() => {
+    if (recordingStartedAtRef.current === null) {
+      recordingStartedAtRef.current = performance.now();
+    }
+    const startMs = recordingStartedAtRef.current;
+    const tick = () => {
       const sec = Math.floor((performance.now() - startMs) / 1000);
       setElapsed((prev) => (prev === sec ? prev : sec));
-    }, 250);
+    };
+    tick();
+    const id = setInterval(tick, 250);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
 
