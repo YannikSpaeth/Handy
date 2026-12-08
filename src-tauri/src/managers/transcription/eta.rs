@@ -80,8 +80,24 @@ pub fn load_speeds(app: &AppHandle) -> SpeedMap {
     };
     store
         .get(STORE_KEY)
-        .and_then(|value| serde_json::from_value(value).ok())
+        .map(|value| parse_speeds(&value))
         .unwrap_or_default()
+}
+
+/// Reads stored speeds entry by entry, so one bad entry (hand-edited, or from
+/// an older format) loses only itself. Values are held to the same bounds as
+/// new samples.
+fn parse_speeds(value: &serde_json::Value) -> SpeedMap {
+    let Some(entries) = value.as_object() else {
+        return SpeedMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(key, value)| {
+            let rtf = value.as_f64().filter(|rtf| rtf.is_finite() && *rtf > 0.0)?;
+            Some((key.clone(), rtf.clamp(MIN_RTF, MAX_RTF)))
+        })
+        .collect()
 }
 
 pub fn save_speeds(app: &AppHandle, speeds: &SpeedMap) {
@@ -167,5 +183,32 @@ mod tests {
         assert_eq!(estimate_ms(&speeds, KEY, 19.0), None);
         assert_eq!(estimate_ms(&speeds, KEY, 20.0), Some(2000));
         assert_eq!(estimate_ms(&speeds, KEY, 0.0), None);
+    }
+
+    #[test]
+    fn stored_speeds_skip_bad_entries_and_keep_the_rest() {
+        let stored = serde_json::json!({
+            "good@cpu": 4.0,
+            "text@cpu": "fast",
+            "zero@cpu": 0.0,
+            "negative@cpu": -2.0,
+            "null@cpu": null,
+        });
+        let speeds = parse_speeds(&stored);
+        assert_eq!(speeds.len(), 1);
+        assert_eq!(speeds["good@cpu"], 4.0);
+    }
+
+    #[test]
+    fn stored_speeds_are_clamped_to_sample_bounds() {
+        let stored = serde_json::json!({ "fast@gpu": 1e9, "slow@cpu": 1e-6 });
+        let speeds = parse_speeds(&stored);
+        assert_eq!(speeds["fast@gpu"], MAX_RTF);
+        assert_eq!(speeds["slow@cpu"], MIN_RTF);
+    }
+
+    #[test]
+    fn stored_speeds_that_are_not_a_map_load_as_empty() {
+        assert!(parse_speeds(&serde_json::json!([1.0, 2.0])).is_empty());
     }
 }

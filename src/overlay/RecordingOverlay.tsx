@@ -1,4 +1,4 @@
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
@@ -155,13 +155,6 @@ const RecordingOverlay: React.FC = () => {
         setIsVisible(true);
       });
 
-      const unlistenEta = await listen<number>("transcription-eta", (event) => {
-        // Read the clock here, not when React renders, so the countdown
-        // starts when the backend did.
-        setEtaDeadline(performance.now() + event.payload);
-        setEtaRemaining(event.payload);
-      });
-
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
@@ -233,7 +226,6 @@ const RecordingOverlay: React.FC = () => {
         unlistenNotice();
         unlistenShow();
         unlistenHide();
-        unlistenEta();
         unlistenReady();
         unlistenLevel();
         unlistenStream();
@@ -253,6 +245,26 @@ const RecordingOverlay: React.FC = () => {
     const id = setInterval(() => setElapsed((e) => e + 1), 1000);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
+
+  // Transcription estimate from the backend. Registration is async, so an
+  // unmount before it resolves unlistens as soon as it does.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: UnlistenFn | undefined;
+    listen<number>("transcription-eta", (event) => {
+      // Read the clock here, not when React renders, so the countdown
+      // starts when the backend did.
+      setEtaDeadline(performance.now() + event.payload);
+      setEtaRemaining(event.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Transcription countdown. Each tick reads the clock rather than counting
   // ticks, so a throttled or late timer never drifts; it stops at 00:00.

@@ -780,32 +780,6 @@ impl TranscriptionManager {
         self.engine.loaded().map(|info| info.backend)
     }
 
-    /// Key for the loaded model's remembered transcription speed, or `None`
-    /// when no model is loaded.
-    fn speed_key(&self) -> Option<String> {
-        let model_id = self.get_current_model()?;
-        let backend = self.current_backend()?;
-        Some(eta::speed_key(&model_id, &backend))
-    }
-
-    /// How long a batch transcription of `sample_count` 16 kHz samples is
-    /// expected to take on the loaded model, from its past speed.
-    pub fn estimate_transcription_ms(&self, sample_count: usize) -> Option<u64> {
-        let key = self.speed_key()?;
-        let audio_secs = sample_count as f64 / 16_000.0;
-        eta::estimate_ms(&eta::load_speeds(&self.app_handle), &key, audio_secs)
-    }
-
-    fn record_transcription_speed(&self, audio_secs: f64, elapsed_secs: f64) {
-        let Some(key) = self.speed_key() else {
-            return;
-        };
-        let mut speeds = eta::load_speeds(&self.app_handle);
-        if eta::record_sample(&mut speeds, &key, audio_secs, elapsed_secs) {
-            eta::save_speeds(&self.app_handle, &speeds);
-        }
-    }
-
     /// Whether a file job is queued or running, which holds the model.
     pub fn job_active(&self) -> bool {
         self.job_active.load(Ordering::Acquire)
@@ -1043,9 +1017,6 @@ impl TranscriptionManager {
             });
         }
 
-        // A live result was mostly decoded while recording, so only batch
-        // runs say how fast the model is.
-        let batch = live.is_none();
         let outcome = match live {
             Some(outcome) => outcome,
             None => self.decode_batch(audio)?,
@@ -1071,9 +1042,6 @@ impl TranscriptionManager {
             "Transcription completed in {:.2}s for {:.2}s of audio ({:.2}x real-time){}",
             elapsed_secs, audio_secs, speedup, translation_note
         );
-        if batch {
-            self.record_transcription_speed(audio_secs, elapsed_secs);
-        }
 
         if final_result.is_empty() {
             info!("Transcription result is empty");
@@ -1100,7 +1068,29 @@ impl TranscriptionManager {
         let mark = self.engine.cancel_mark();
         self.touch_activity();
         let batch = self.batch_context(&audio)?;
-        self.transcribe_cpp(mark, batch, audio)
+        // Only now are the model and backend that will run this known, and
+        // the timing below covers the decode alone, not the load wait.
+        let key = eta::speed_key(&batch.active_model, &batch.info.backend);
+        let backend = batch.info.backend.clone();
+        let audio_secs = audio.len() as f64 / 16_000.0;
+        if overlay::is_session_showing() {
+            let speeds = eta::load_speeds(&self.app_handle);
+            if let Some(estimated_ms) = eta::estimate_ms(&speeds, &key, audio_secs) {
+                overlay::emit_transcription_eta(&self.app_handle, estimated_ms);
+            }
+        }
+        let started = Instant::now();
+        let outcome = self.transcribe_cpp(mark, batch, audio)?;
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        // A GPU fallback mid-run folds a reload into the timing and changes
+        // the backend, so that run says nothing reliable about either.
+        if self.current_backend().as_deref() == Some(backend.as_str()) {
+            let mut speeds = eta::load_speeds(&self.app_handle);
+            if eta::record_sample(&mut speeds, &key, audio_secs, elapsed_secs) {
+                eta::save_speeds(&self.app_handle, &speeds);
+            }
+        }
+        Ok(outcome)
     }
 
     /// Waits out any model load, then reads what a batch transcription of
