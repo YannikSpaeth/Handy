@@ -36,6 +36,7 @@ use tauri_specta::Event;
 use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
 
 mod chunked;
+pub mod eta;
 mod job;
 mod live;
 pub mod policy;
@@ -779,6 +780,32 @@ impl TranscriptionManager {
         self.engine.loaded().map(|info| info.backend)
     }
 
+    /// Key for the loaded model's remembered transcription speed, or `None`
+    /// when no model is loaded.
+    fn speed_key(&self) -> Option<String> {
+        let model_id = self.get_current_model()?;
+        let backend = self.current_backend()?;
+        Some(eta::speed_key(&model_id, &backend))
+    }
+
+    /// How long a batch transcription of `sample_count` 16 kHz samples is
+    /// expected to take on the loaded model, from its past speed.
+    pub fn estimate_transcription_ms(&self, sample_count: usize) -> Option<u64> {
+        let key = self.speed_key()?;
+        let audio_secs = sample_count as f64 / 16_000.0;
+        eta::estimate_ms(&eta::load_speeds(&self.app_handle), &key, audio_secs)
+    }
+
+    fn record_transcription_speed(&self, audio_secs: f64, elapsed_secs: f64) {
+        let Some(key) = self.speed_key() else {
+            return;
+        };
+        let mut speeds = eta::load_speeds(&self.app_handle);
+        if eta::record_sample(&mut speeds, &key, audio_secs, elapsed_secs) {
+            eta::save_speeds(&self.app_handle, &speeds);
+        }
+    }
+
     /// Whether a file job is queued or running, which holds the model.
     pub fn job_active(&self) -> bool {
         self.job_active.load(Ordering::Acquire)
@@ -1016,6 +1043,9 @@ impl TranscriptionManager {
             });
         }
 
+        // A live result was mostly decoded while recording, so only batch
+        // runs say how fast the model is.
+        let batch = live.is_none();
         let outcome = match live {
             Some(outcome) => outcome,
             None => self.decode_batch(audio)?,
@@ -1041,6 +1071,9 @@ impl TranscriptionManager {
             "Transcription completed in {:.2}s for {:.2}s of audio ({:.2}x real-time){}",
             elapsed_secs, audio_secs, speedup, translation_note
         );
+        if batch {
+            self.record_transcription_speed(audio_secs, elapsed_secs);
+        }
 
         if final_result.is_empty() {
             info!("Transcription result is empty");

@@ -723,6 +723,9 @@ impl ShortcutAction for TranscribeAction {
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
         let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
+        // A live decode has mostly finished by now, so only a batch run gets an
+        // estimate of how long it will take.
+        let show_eta = !use_streaming_overlay && !tm.is_streaming();
         if use_streaming_overlay {
             tm.emit_stream_working(StreamWorkKind::Transcribing);
         } else {
@@ -787,6 +790,11 @@ impl ShortcutAction for TranscribeAction {
                     // otherwise a batch run of the samples. A cancel is surfaced
                     // as an error, so it never starts a batch run.
                     let transcription_time = Instant::now();
+                    if show_eta {
+                        if let Some(estimated_ms) = tm.estimate_transcription_ms(sample_count) {
+                            utils::emit_transcription_eta(&ah, estimated_ms);
+                        }
+                    }
                     let transcription_result = tm.transcribe_recording(samples);
 
                     // Await WAV save and verify

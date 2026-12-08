@@ -478,3 +478,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Transcription countdown beside the label: the label ellipsizes first so the
+   time always fits the working pill. */
+.swork {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 8px;
+}
+.swork .swork-label {
+  padding: 0;
+}
+.seta {
+  flex: none;
+  font-size: 12px;
+  color: var(--s-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
