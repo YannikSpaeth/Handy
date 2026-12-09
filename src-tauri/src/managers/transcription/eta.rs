@@ -81,7 +81,13 @@ pub fn speed_key(model_id: &str, backend: &str) -> String {
 /// [`MAX_SAMPLES`]. Returns whether it was used; too-short clips and
 /// implausible timings are ignored.
 pub fn record_sample(speeds: &mut SpeedMap, key: &str, audio_secs: f64, elapsed_secs: f64) -> bool {
-    record_sample_at(speeds, key, audio_secs, elapsed_secs, Local::now().timestamp())
+    record_sample_at(
+        speeds,
+        key,
+        audio_secs,
+        elapsed_secs,
+        Local::now().timestamp(),
+    )
 }
 
 fn record_sample_at(
@@ -267,7 +273,13 @@ mod tests {
     fn with_samples(samples: &[(f64, f64)], recorded_at_unix: i64) -> SpeedMap {
         let mut speeds = SpeedMap::new();
         for &(audio, secs) in samples {
-            assert!(record_sample_at(&mut speeds, KEY, audio, secs, recorded_at_unix));
+            assert!(record_sample_at(
+                &mut speeds,
+                KEY,
+                audio,
+                secs,
+                recorded_at_unix
+            ));
         }
         speeds
     }
@@ -281,7 +293,10 @@ mod tests {
     fn one_short_clip_does_not_predict_a_crawl() {
         let speeds = with_samples(&[(2.2, 9.5)], now());
         let five_minutes = estimate_secs(&speeds, 300.0);
-        assert!((120.0..=160.0).contains(&five_minutes), "got {five_minutes}s");
+        assert!(
+            (120.0..=160.0).contains(&five_minutes),
+            "got {five_minutes}s"
+        );
     }
 
     #[test]
@@ -312,7 +327,14 @@ mod tests {
     #[test]
     fn only_the_newest_samples_are_kept() {
         let speeds = with_samples(
-            &[(1.0, 1.0), (2.0, 1.0), (3.0, 1.0), (4.0, 1.0), (5.0, 1.0), (6.0, 1.0)],
+            &[
+                (1.0, 1.0),
+                (2.0, 1.0),
+                (3.0, 1.0),
+                (4.0, 1.0),
+                (5.0, 1.0),
+                (6.0, 1.0),
+            ],
             now(),
         );
         let audio: Vec<f64> = speeds[KEY].iter().map(|s| s.audio_secs).collect();
