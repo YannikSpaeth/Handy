@@ -234,8 +234,12 @@ pub fn cancel_current_operation(app: &AppHandle) {
     // dictations it overlapped alone.
     let tm = app.state::<Arc<TranscriptionManager>>();
     tm.cancel_stream();
-    if !(recording_was_active && crate::dictation_queue::has_jobs()) {
+    if !(recording_was_active && crate::dictation_queue::has_pending_or_active()) {
         tm.cancel_transcription();
+    }
+    if recording_was_active {
+        // The take never reaches the queue: drop its context screenshot.
+        crate::dictation_queue::discard_current_recording();
     }
 
     // Update tray icon and hide overlay

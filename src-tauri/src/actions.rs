@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -122,42 +122,55 @@ static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 struct FinishGuard {
     app: AppHandle,
     tm: Arc<TranscriptionManager>,
-    coordinator_released: bool,
+    released: CoordinatorRelease,
 }
 
-impl FinishGuard {
-    fn new(app: AppHandle, tm: Arc<TranscriptionManager>) -> Self {
-        Self {
-            app,
-            tm,
-            coordinator_released: false,
-        }
-    }
+/// Lets the coordinator accept the next recording, at most once.
+#[derive(Clone)]
+struct CoordinatorRelease {
+    app: AppHandle,
+    done: Arc<AtomicBool>,
+}
 
-    /// Let the coordinator accept the next recording. Idempotent.
-    fn release_coordinator(&mut self) {
-        if self.coordinator_released {
+impl CoordinatorRelease {
+    fn release(&self) {
+        if self.done.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.coordinator_released = true;
         if let Some(c) = self.app.try_state::<TranscriptionCoordinator>() {
             c.notify_processing_finished();
         }
     }
 }
 
+impl FinishGuard {
+    fn new(app: AppHandle, tm: Arc<TranscriptionManager>) -> Self {
+        let released = CoordinatorRelease {
+            app: app.clone(),
+            done: Arc::new(AtomicBool::new(false)),
+        };
+        Self { app, tm, released }
+    }
+
+    /// A handle that releases the coordinator early, while the guard lives
+    /// on with the queued job.
+    fn release_handle(&self) -> CoordinatorRelease {
+        self.released.clone()
+    }
+}
+
 impl Drop for FinishGuard {
     fn drop(&mut self) {
-        // A newer recording or queued job still needs the model.
-        let model_still_needed = dictation_queue::has_jobs()
-            || self
-                .app
-                .try_state::<Arc<AudioRecordingManager>>()
-                .is_some_and(|rm| rm.is_recording());
-        if !model_still_needed {
+        // A newer recording still needs the model; queued jobs are checked
+        // by maybe_unload_immediately itself.
+        let recording = self
+            .app
+            .try_state::<Arc<AudioRecordingManager>>()
+            .is_some_and(|rm| rm.is_recording());
+        if !recording {
             self.tm.maybe_unload_immediately("transcription session");
         }
-        self.release_coordinator();
+        self.released.release();
         // The pipeline just freed its large transient buffers (captured PCM,
         // WAV copy, engine scratch); hand the cached pages back to the OS so
         // they don't sit in malloc arenas until they get swapped out (#1792).
@@ -793,16 +806,17 @@ impl ShortcutAction for TranscribeAction {
         let session = RECORDING_SESSION.load(Ordering::SeqCst);
 
         tauri::async_runtime::spawn(async move {
-            let mut guard = FinishGuard::new(ah.clone(), Arc::clone(&tm));
+            let guard = FinishGuard::new(ah.clone(), Arc::clone(&tm));
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
             );
 
-            let context = dictation_queue::take_context(session);
+            let mut context = dictation_queue::take_context(session, Some(hm.recordings_dir()));
             let stop_recording_time = Instant::now();
             let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) else {
                 debug!("No samples retrieved from recording stop");
+                context.discard_screenshot();
                 // Tear down any streaming worker so its channel doesn't leak.
                 tm.cancel_stream();
                 utils::hide_recording_overlay(&ah);
@@ -823,6 +837,7 @@ impl ShortcutAction for TranscribeAction {
 
             if rm.was_cancelled_since(cancel_generation) {
                 debug!("Transcription operation cancelled after recording stop");
+                context.discard_screenshot();
                 tm.cancel_stream();
                 utils::hide_recording_overlay(&ah);
                 set_tray_state(&ah, TrayIconState::Idle);
@@ -831,6 +846,7 @@ impl ShortcutAction for TranscribeAction {
 
             if samples.is_empty() {
                 debug!("Recording produced no audio samples; skipping persistence");
+                context.discard_screenshot();
                 // Tear down any streaming worker so its channel doesn't leak
                 // and block the next start_stream.
                 tm.cancel_stream();
@@ -841,15 +857,12 @@ impl ShortcutAction for TranscribeAction {
             // The audio is safe on disk before decoding begins.
             let sample_count = samples.len();
             let file_name = context.wav_file_name();
-            let wav_saved = save_recording(
-                hm.recordings_dir().join(&file_name),
-                samples.clone(),
-                sample_count,
-            )
-            .await;
+            let wav_path = hm.recordings_dir().join(&file_name);
+            let wav_saved = save_recording(wav_path.clone(), samples.clone(), sample_count).await;
 
             if rm.was_cancelled_since(cancel_generation) {
                 debug!("Transcription operation cancelled after saving the recording");
+                discard_take(&mut context, &wav_path);
                 tm.cancel_stream();
                 utils::hide_recording_overlay(&ah);
                 set_tray_state(&ah, TrayIconState::Idle);
@@ -860,14 +873,12 @@ impl ShortcutAction for TranscribeAction {
             // another recording can open one, so it keeps the pipeline busy.
             // A batch decode doesn't: the next recording may start right away.
             let live = tm.has_live_session();
+            let release = guard.release_handle();
             let job_id = dictation_queue::enqueue(&ah, context.stacked);
             let slot = QueueSlot {
                 app: ah.clone(),
                 id: job_id,
             };
-            if !live {
-                guard.release_coordinator();
-            }
 
             let job = QueuedJob {
                 app: ah,
@@ -878,6 +889,7 @@ impl ShortcutAction for TranscribeAction {
                 session,
                 context,
                 file_name,
+                wav_path,
                 wav_saved,
                 samples,
                 sample_count,
@@ -888,6 +900,8 @@ impl ShortcutAction for TranscribeAction {
                 cancel_generation,
                 stop_time,
             };
+            // Submit before releasing: the next recording can only be queued
+            // behind this one, never ahead of it.
             dictation_queue::submit(async move {
                 let _guard = guard;
                 // Declared last so it drops first: the job leaves the queue
@@ -895,6 +909,9 @@ impl ShortcutAction for TranscribeAction {
                 let _slot = slot;
                 job.run().await;
             });
+            if !live {
+                release.release();
+            }
         });
 
         debug!(
@@ -942,6 +959,16 @@ impl Drop for QueueSlot {
     }
 }
 
+/// Delete a take that never reached history: its WAV and its screenshot.
+fn discard_take(context: &mut dictation_queue::RecordingContext, wav_path: &std::path::Path) {
+    context.discard_screenshot();
+    if wav_path.exists() {
+        if let Err(e) = std::fs::remove_file(wav_path) {
+            warn!("Couldn't delete {}: {e}", wav_path.display());
+        }
+    }
+}
+
 /// A stopped recording waiting on the transcription queue.
 struct QueuedJob {
     app: AppHandle,
@@ -952,6 +979,7 @@ struct QueuedJob {
     session: u64,
     context: dictation_queue::RecordingContext,
     file_name: String,
+    wav_path: std::path::PathBuf,
     wav_saved: bool,
     samples: Vec<f32>,
     sample_count: usize,
@@ -963,32 +991,36 @@ struct QueuedJob {
     stop_time: Instant,
 }
 
-/// A cancel ends a job only while no other recording overlaps it: Escape on
-/// a newer recording must not throw away the dictations queued before it.
-fn job_cancelled(rm: &AudioRecordingManager, cancel_generation: u64, job_id: u64) -> bool {
-    rm.was_cancelled_since(cancel_generation) && !dictation_queue::is_stacked(job_id)
-}
-
 /// Whether `session` is still the newest one, and so owns the overlay and tray.
 fn owns_ui(session: u64) -> bool {
     RECORDING_SESSION.load(Ordering::SeqCst) == session
 }
 
 impl QueuedJob {
+    /// A cancel ends a job only while no other recording overlaps it: Escape
+    /// on a newer recording must not throw away the dictations queued before it.
     fn is_cancelled(&self) -> bool {
-        job_cancelled(&self.rm, self.cancel_generation, self.job_id)
+        self.rm.was_cancelled_since(self.cancel_generation)
+            && !dictation_queue::is_stacked(self.job_id)
     }
 
     fn owns_ui(&self) -> bool {
         owns_ui(self.session)
     }
 
-    fn end_cancelled(&self, stage: &str) {
-        debug!("Transcription operation cancelled {stage}");
+    /// Reset the overlay and tray, unless a newer recording owns them.
+    fn release_ui(&self) {
         if self.owns_ui() {
             utils::hide_recording_overlay(&self.app);
             set_tray_state(&self.app, TrayIconState::Idle);
         }
+    }
+
+    /// A cancel before the take reached history: nothing of it stays on disk.
+    fn end_cancelled_unsaved(&mut self, stage: &str) {
+        debug!("Transcription operation cancelled {stage}");
+        discard_take(&mut self.context, &self.wav_path);
+        self.release_ui();
     }
 
     fn raise(&self, notice: Notice) {
@@ -997,6 +1029,10 @@ impl QueuedJob {
         } else {
             notices::raise_without_overlay(&self.app, notice);
         }
+    }
+
+    fn emit_complete(&self, outcome: TranscriptionOutcome) {
+        emit_transcription_complete(&self.app, outcome, self.sample_count, self.stop_time);
     }
 
     async fn run(mut self) {
@@ -1009,7 +1045,7 @@ impl QueuedJob {
         };
 
         if self.is_cancelled() {
-            self.end_cancelled("before output handling");
+            self.end_cancelled_unsaved("before output handling");
             return;
         }
 
@@ -1036,20 +1072,15 @@ impl QueuedJob {
                 show_processing_overlay(&self.app);
             }
         }
-        let Some(processed) = complete_unless_cancelled(
+        let processed = complete_unless_cancelled(
             process_transcription_output(&self.app, &transcription, self.post_process),
             || self.is_cancelled(),
         )
-        .await
-        else {
-            self.end_cancelled("during output handling");
+        .await;
+        let Some(processed) = processed.filter(|_| !self.is_cancelled()) else {
+            self.end_cancelled_unsaved("during output handling");
             return;
         };
-
-        if self.is_cancelled() {
-            self.end_cancelled("before paste");
-            return;
-        }
 
         // Save to history if WAV was saved
         let entry = if self.wav_saved {
@@ -1079,7 +1110,8 @@ impl QueuedJob {
         )
         .await
         else {
-            self.end_cancelled("during hook");
+            debug!("Transcription operation cancelled during hook");
+            self.release_ui();
             return;
         };
 
@@ -1092,31 +1124,29 @@ impl QueuedJob {
                     self.stop_time,
                 );
             } else {
-                emit_transcription_complete(
-                    &self.app,
-                    empty_outcome(self.input_silent),
-                    self.sample_count,
-                    self.stop_time,
-                );
+                self.emit_complete(empty_outcome(self.input_silent));
             }
             return;
         }
 
-        // Paste only where the user started dictating, and only when no other
-        // dictation overlapped this one; otherwise the text could land in
-        // whatever window has focus now.
+        // Paste only where the user started dictating, only when no other
+        // dictation overlapped this one, and only while no newer recording
+        // owns the screen; otherwise the text could land in whatever window
+        // has focus now. Decided right before pasting.
         let was_stacked = dictation_queue::is_stacked(self.job_id);
         let current_window = dictation_queue::foreground_window();
-        if dictation_queue::should_auto_paste(
-            was_stacked,
-            self.context.start_window,
-            current_window,
-        ) {
+        let paste = self.owns_ui()
+            && dictation_queue::should_auto_paste(
+                was_stacked,
+                self.context.start_window,
+                current_window,
+            );
+        if paste {
             self.paste(final_text, processed.post_process_failed);
         } else {
             debug!(
-                "Not pasting (stacked: {was_stacked}, focus changed: {}); saved to history",
-                self.context.start_window != current_window
+                "Not pasting (stacked: {was_stacked}, start: {:?}, now: {:?})",
+                self.context.start_window, current_window
             );
             self.finish_unpasted(entry);
         }
@@ -1144,114 +1174,79 @@ impl QueuedJob {
         if self.owns_ui() {
             set_tray_state(&self.app, TrayIconState::Idle);
         }
-        emit_transcription_complete(
-            &self.app,
-            TranscriptionOutcome::Failed,
-            self.sample_count,
-            self.stop_time,
-        );
+        self.emit_complete(TranscriptionOutcome::Failed);
     }
 
-    /// The text is in history but was not pasted: chime, and list it as
-    /// unread so a companion app can point the user at it.
-    fn finish_unpasted(&self, entry: Option<HistoryEntry>) {
+    /// Not pasted. With the text in history: chime, and list it as unread
+    /// so a companion app can point the user at it. Without it, the
+    /// dictation failed.
+    fn finish_unpasted(&mut self, entry: Option<HistoryEntry>) {
+        let Some(entry) = entry else {
+            error!("Dictation was neither pasted nor saved to history");
+            self.release_ui();
+            self.emit_complete(TranscriptionOutcome::Failed);
+            return;
+        };
         play_completion_sound(&self.app);
-        if let Some(entry) = entry {
-            dictation_queue::mark_unread(
-                &self.app,
-                dictation_queue::UnreadEntry {
-                    id: entry.id,
-                    file_name: entry.file_name,
-                    screenshot_file: self.context.screenshot_file_name(),
-                    timestamp: chrono::Utc::now().timestamp(),
-                },
-            );
-        }
+        dictation_queue::mark_unread(
+            &self.app,
+            dictation_queue::UnreadEntry {
+                id: entry.id,
+                file_name: entry.file_name,
+                screenshot_file: self.context.screenshot_file_name(),
+                timestamp: chrono::Utc::now().timestamp(),
+            },
+        );
         if self.owns_ui() {
             notices::clear(&self.app, NoticeSource::Dictation);
-            utils::hide_recording_overlay(&self.app);
-            set_tray_state(&self.app, TrayIconState::Idle);
         }
-        emit_transcription_complete(
-            &self.app,
-            TranscriptionOutcome::Saved,
-            self.sample_count,
-            self.stop_time,
-        );
+        self.release_ui();
+        self.emit_complete(TranscriptionOutcome::Saved);
     }
 
+    /// Paste on the queue worker: never the main thread, which a paste into
+    /// Handy's own windows needs free, and the job stays queued (so a new
+    /// recording still counts as overlapping it) until the paste is done.
     fn paste(&self, final_text: String, post_process_failed: bool) {
-        let ah = self.app.clone();
-        let rm = Arc::clone(&self.rm);
         let paste_time = Instant::now();
-        let (cancel_generation, job_id, session) =
-            (self.cancel_generation, self.job_id, self.session);
-        let (sample_count, stop_time) = (self.sample_count, self.stop_time);
-        // Off the main thread: paste sleeps between steps, and a
-        // paste into Handy's own windows needs the main thread free.
-        let spawned = std::thread::Builder::new()
-            .name("paste".into())
-            .spawn(move || {
-                if job_cancelled(&rm, cancel_generation, job_id) {
-                    debug!("Transcription operation cancelled before paste");
-                    utils::hide_recording_overlay(&ah);
-                    set_tray_state(&ah, TrayIconState::Idle);
-                    return;
+        let (outcome, notice) = match utils::paste(final_text, self.app.clone()) {
+            Ok(utils::PasteOutcome::Pasted) => {
+                debug!("Text pasted successfully in {:?}", paste_time.elapsed());
+                // Leave a newer session's notice alone.
+                if self.owns_ui() {
+                    notices::clear(&self.app, NoticeSource::Dictation);
                 }
-
-                // A new session may have taken over the UI while this paste ran.
-                let (outcome, notice) = match utils::paste(final_text, ah.clone()) {
-                    Ok(utils::PasteOutcome::Pasted) => {
-                        debug!("Text pasted successfully in {:?}", paste_time.elapsed());
-                        // Leave a newer session's notice alone.
-                        if owns_ui(session) {
-                            notices::clear(&ah, NoticeSource::Dictation);
-                        }
-                        let notice = post_process_failed.then(|| {
-                            Notice::new(NoticeCode::PostProcessFailed, NoticeSource::Dictation)
-                        });
-                        (TranscriptionOutcome::Typed, notice)
-                    }
-                    Ok(utils::PasteOutcome::Blocked) => (
-                        TranscriptionOutcome::Failed,
-                        Some(Notice::new(
-                            NoticeCode::PasteBlockedElevated,
-                            NoticeSource::Dictation,
-                        )),
-                    ),
-                    Err(e) => {
-                        error!("Failed to paste transcription: {}", e);
-                        (
-                            TranscriptionOutcome::Failed,
-                            Some(Notice::new(
-                                NoticeCode::PasteFailed,
-                                NoticeSource::Dictation,
-                            )),
-                        )
-                    }
-                };
-                match (owns_ui(session), notice) {
-                    (true, Some(notice)) => notices::raise(&ah, notice),
-                    (true, None) => utils::hide_recording_overlay(&ah),
-                    (false, Some(notice)) => notices::raise_without_overlay(&ah, notice),
-                    (false, None) => {}
-                }
-                if owns_ui(session) {
-                    set_tray_state(&ah, TrayIconState::Idle);
-                }
-                emit_transcription_complete(&ah, outcome, sample_count, stop_time);
-            });
-        if let Err(e) = spawned {
-            error!("Failed to start the paste thread: {:?}", e);
-            utils::hide_recording_overlay(&self.app);
-            set_tray_state(&self.app, TrayIconState::Idle);
-            emit_transcription_complete(
-                &self.app,
+                let notice = post_process_failed
+                    .then(|| Notice::new(NoticeCode::PostProcessFailed, NoticeSource::Dictation));
+                (TranscriptionOutcome::Typed, notice)
+            }
+            Ok(utils::PasteOutcome::Blocked) => (
                 TranscriptionOutcome::Failed,
-                self.sample_count,
-                self.stop_time,
-            );
+                Some(Notice::new(
+                    NoticeCode::PasteBlockedElevated,
+                    NoticeSource::Dictation,
+                )),
+            ),
+            Err(e) => {
+                error!("Failed to paste transcription: {}", e);
+                (
+                    TranscriptionOutcome::Failed,
+                    Some(Notice::new(
+                        NoticeCode::PasteFailed,
+                        NoticeSource::Dictation,
+                    )),
+                )
+            }
+        };
+        match notice {
+            Some(notice) => self.raise(notice),
+            None if self.owns_ui() => utils::hide_recording_overlay(&self.app),
+            None => {}
         }
+        if self.owns_ui() {
+            set_tray_state(&self.app, TrayIconState::Idle);
+        }
+        self.emit_complete(outcome);
     }
 }
 

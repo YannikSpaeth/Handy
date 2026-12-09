@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Event carrying the number of dictations waiting for or in transcription.
@@ -35,17 +36,116 @@ const SCREENSHOT_MAX_WIDTH: usize = 1920;
 
 pub type JobId = u64;
 
+/// Which window had keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum WindowFocus {
+    /// The platform can't tell (macOS, Linux): pasting follows the normal rules.
+    Untracked,
+    /// The platform tracks focus but the lookup failed: never paste blindly.
+    Unknown,
+    /// The focused window's handle.
+    Window(isize),
+}
+
+impl WindowFocus {
+    /// What a recording whose start was never recorded is treated as.
+    pub fn unrecorded() -> Self {
+        if cfg!(target_os = "windows") {
+            WindowFocus::Unknown
+        } else {
+            WindowFocus::Untracked
+        }
+    }
+}
+
+/// A screenshot being written next to a recording on a background thread.
+#[derive(Debug)]
+pub struct ScreenshotHandle {
+    path: PathBuf,
+    writer: Option<JoinHandle<bool>>,
+}
+
+impl ScreenshotHandle {
+    /// Run `write` on a background thread. A failed write leaves no file.
+    pub fn spawn(
+        path: PathBuf,
+        write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    ) -> Option<Self> {
+        let target = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("context-screenshot".into())
+            .spawn(move || match write(&target) {
+                Ok(()) => true,
+                Err(e) => {
+                    debug!("Couldn't save context screenshot: {e}");
+                    let _ = fs::remove_file(&target);
+                    false
+                }
+            });
+        match spawned {
+            Ok(writer) => Some(Self {
+                path,
+                writer: Some(writer),
+            }),
+            Err(e) => {
+                debug!("Couldn't start the screenshot writer: {e}");
+                None
+            }
+        }
+    }
+
+    /// Wait for the writer; whether the screenshot is on disk.
+    fn wait(&mut self) -> bool {
+        let written = match self.writer.take() {
+            Some(writer) => writer.join().unwrap_or(false),
+            None => true,
+        };
+        written && self.path.exists()
+    }
+
+    /// The screenshot's file name, once it is safely written.
+    pub fn file_name(&mut self) -> Option<String> {
+        if !self.wait() {
+            return None;
+        }
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    /// Wait for the writer, then delete whatever it wrote.
+    pub fn discard(mut self) {
+        self.wait();
+        if self.path.exists() {
+            if let Err(e) = fs::remove_file(&self.path) {
+                warn!("Couldn't delete screenshot {}: {e}", self.path.display());
+            }
+        }
+    }
+
+    /// [`ScreenshotHandle::discard`] without blocking the caller.
+    pub fn discard_in_background(self) {
+        let spawned = std::thread::Builder::new()
+            .name("discard-screenshot".into())
+            .spawn(move || self.discard());
+        if let Err(e) = spawned {
+            warn!("Couldn't start screenshot cleanup: {e}");
+        }
+    }
+}
+
 /// What a recording knew when it started.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RecordingContext {
     /// File stem shared by the WAV and the screenshot, e.g. `handy-1796736877`.
     pub stem: String,
-    /// Foreground window when recording started (Windows only).
-    pub start_window: Option<isize>,
+    /// The window focused when recording started.
+    pub start_window: WindowFocus,
     /// Another job was transcribing or queued when this recording started.
     pub stacked: bool,
-    /// A screenshot was captured and is being written next to the WAV.
-    pub has_screenshot: bool,
+    /// The screenshot taken when recording started, if any.
+    pub screenshot: Option<ScreenshotHandle>,
 }
 
 impl RecordingContext {
@@ -53,9 +153,18 @@ impl RecordingContext {
         format!("{}.wav", self.stem)
     }
 
-    pub fn screenshot_file_name(&self) -> Option<String> {
-        self.has_screenshot
-            .then(|| screenshot_file_name(&self.wav_file_name()))
+    /// The screenshot's file name if one was written for this recording.
+    pub fn screenshot_file_name(&mut self) -> Option<String> {
+        self.screenshot
+            .as_mut()
+            .and_then(ScreenshotHandle::file_name)
+    }
+
+    /// Drop this recording's screenshot from disk, without blocking.
+    pub fn discard_screenshot(&mut self) {
+        if let Some(screenshot) = self.screenshot.take() {
+            screenshot.discard_in_background();
+        }
     }
 }
 
@@ -82,10 +191,14 @@ impl QueueState {
         stacked
     }
 
-    /// A unique, increasing timestamp for a recording's file stem, so two
-    /// recordings inside one second never share a WAV name.
-    pub fn next_stamp(&mut self, now: i64) -> i64 {
-        let stamp = now.max(self.last_stamp.saturating_add(1));
+    /// A unique, increasing timestamp for a recording's file stem. Never
+    /// reuses one from this run, nor one whose files already exist on disk
+    /// (from an earlier run, or a clock that went backwards).
+    pub fn next_stamp(&mut self, now: i64, taken: impl Fn(i64) -> bool) -> i64 {
+        let mut stamp = now.max(self.last_stamp.saturating_add(1));
+        while taken(stamp) {
+            stamp = stamp.saturating_add(1);
+        }
         self.last_stamp = stamp;
         stamp
     }
@@ -120,8 +233,11 @@ impl QueueState {
         self.pending.front().copied()
     }
 
-    fn set_context(&mut self, session: u64, context: RecordingContext) {
-        self.current = Some((session, context));
+    /// Remember the context of `session`; returns one it replaced, if any.
+    fn set_context(&mut self, session: u64, context: RecordingContext) -> Option<RecordingContext> {
+        self.current
+            .replace((session, context))
+            .map(|(_, context)| context)
     }
 
     fn take_context(&mut self, session: u64) -> Option<RecordingContext> {
@@ -132,6 +248,10 @@ impl QueueState {
                 None
             }
         }
+    }
+
+    fn take_any_context(&mut self) -> Option<RecordingContext> {
+        self.current.take().map(|(_, context)| context)
     }
 }
 
@@ -146,13 +266,21 @@ fn with_queue<T>(f: impl FnOnce(&mut QueueState) -> T) -> T {
 }
 
 /// Whether to paste a finished job into the focused app. Never for a stacked
-/// job, and only when the window focused at the start still has focus.
+/// job, and only when the window focused at the start provably still has
+/// focus. Where focus is tracked, an unknown window is never a match.
 pub fn should_auto_paste(
     was_stacked: bool,
-    start_window: Option<isize>,
-    current_window: Option<isize>,
+    start_window: WindowFocus,
+    current_window: WindowFocus,
 ) -> bool {
-    !was_stacked && start_window == current_window
+    if was_stacked {
+        return false;
+    }
+    match (start_window, current_window) {
+        (WindowFocus::Untracked, WindowFocus::Untracked) => true,
+        (WindowFocus::Window(start), WindowFocus::Window(current)) => start == current,
+        _ => false,
+    }
 }
 
 /// The screenshot that belongs to a recording: same stem, `.png` extension.
@@ -161,57 +289,69 @@ pub fn screenshot_file_name(wav_file_name: &str) -> String {
     format!("{stem}.png")
 }
 
+/// Whether a recording stem's WAV or screenshot already exists in `dir`.
+fn stem_taken(dir: Option<&Path>, stamp: i64) -> bool {
+    dir.is_some_and(|dir| {
+        let stem = format!("handy-{stamp}");
+        dir.join(format!("{stem}.wav")).exists() || dir.join(format!("{stem}.png")).exists()
+    })
+}
+
 /// Records the start of a recording for `session`: its file stem, focused
 /// window, stacked state and (on Windows) a screenshot of the cursor's monitor.
 pub fn begin_recording(
     session: u64,
-    start_window: Option<isize>,
+    start_window: WindowFocus,
     screenshot: Option<Screenshot>,
     recordings_dir: Option<&Path>,
 ) {
-    let screenshot = screenshot.zip(recordings_dir);
     let now = chrono::Utc::now().timestamp();
-    let context = with_queue(|q| {
+    let (stem, stacked) = with_queue(|q| {
         let stacked = q.begin_recording();
-        let stamp = q.next_stamp(now);
-        let context = RecordingContext {
-            stem: format!("handy-{stamp}"),
-            start_window,
-            stacked,
-            has_screenshot: screenshot.is_some(),
-        };
-        q.set_context(session, context.clone());
-        context
+        let stamp = q.next_stamp(now, |stamp| stem_taken(recordings_dir, stamp));
+        (format!("handy-{stamp}"), stacked)
     });
-    if context.stacked {
-        debug!("Recording '{}' started while jobs are queued", context.stem);
+    if stacked {
+        debug!("Recording '{stem}' started while jobs are queued");
     }
-    if let Some((shot, dir)) = screenshot {
-        let path = dir.join(screenshot_file_name(&context.wav_file_name()));
-        let spawned = std::thread::Builder::new()
-            .name("context-screenshot".into())
-            .spawn(move || {
-                if let Err(e) = shot.save_png(&path) {
-                    debug!("Couldn't save context screenshot: {e}");
-                }
-            });
-        if let Err(e) = spawned {
-            debug!("Couldn't start the screenshot writer: {e}");
-        }
+    let screenshot = screenshot.zip(recordings_dir).and_then(|(shot, dir)| {
+        let path = dir.join(format!("{stem}.png"));
+        ScreenshotHandle::spawn(path, move |path| shot.save_png(path))
+    });
+    let context = RecordingContext {
+        stem,
+        start_window,
+        stacked,
+        screenshot,
+    };
+    // A context nobody took belongs to a recording that never stopped.
+    if let Some(mut stale) = with_queue(|q| q.set_context(session, context)) {
+        stale.discard_screenshot();
     }
 }
 
 /// The context recorded at the start of `session`, or a fresh one.
-pub fn take_context(session: u64) -> RecordingContext {
+pub fn take_context(session: u64, recordings_dir: Option<&Path>) -> RecordingContext {
     let now = chrono::Utc::now().timestamp();
-    with_queue(|q| {
-        q.take_context(session).unwrap_or_else(|| RecordingContext {
-            stem: format!("handy-{}", q.next_stamp(now)),
-            start_window: None,
-            stacked: !q.pending.is_empty(),
-            has_screenshot: false,
-        })
+    with_queue(|q| match q.take_context(session) {
+        Some(context) => context,
+        None => {
+            let stamp = q.next_stamp(now, |stamp| stem_taken(recordings_dir, stamp));
+            RecordingContext {
+                stem: format!("handy-{stamp}"),
+                start_window: WindowFocus::unrecorded(),
+                stacked: q.pending_count() > 0,
+                screenshot: None,
+            }
+        }
     })
+}
+
+/// A recording was cancelled before it stopped: drop its screenshot.
+pub fn discard_current_recording() {
+    if let Some(mut context) = with_queue(QueueState::take_any_context) {
+        context.discard_screenshot();
+    }
 }
 
 pub fn enqueue(app: &AppHandle, recording_stacked: bool) -> JobId {
@@ -232,7 +372,8 @@ pub fn is_stacked(id: JobId) -> bool {
     with_queue(|q| q.is_stacked(id))
 }
 
-pub fn has_jobs() -> bool {
+/// Whether any dictation is queued or transcribing.
+pub fn has_pending_or_active() -> bool {
     with_queue(|q| q.pending_count() > 0)
 }
 
@@ -291,18 +432,22 @@ pub fn submit(job: impl Future<Output = ()> + Send + 'static) {
     tauri::async_runtime::spawn(job);
 }
 
-/// The window that has keyboard focus, if the platform can tell.
+/// The window that has keyboard focus.
 #[cfg(target_os = "windows")]
-pub fn foreground_window() -> Option<isize> {
+pub fn foreground_window() -> WindowFocus {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: GetForegroundWindow takes no arguments and only reads state.
     let window = unsafe { GetForegroundWindow() };
-    (!window.is_invalid()).then_some(window.0 as isize)
+    if window.is_invalid() {
+        WindowFocus::Unknown
+    } else {
+        WindowFocus::Window(window.0 as isize)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn foreground_window() -> Option<isize> {
-    None
+pub fn foreground_window() -> WindowFocus {
+    WindowFocus::Untracked
 }
 
 /// One entry in `unread_history.json`.
@@ -312,7 +457,7 @@ pub struct UnreadEntry {
     pub id: i64,
     /// WAV file name in the recordings dir, e.g. `handy-1796736877.wav`.
     pub file_name: String,
-    /// Matching screenshot in the recordings dir, if one was captured.
+    /// Matching screenshot in the recordings dir, if one was written.
     pub screenshot_file: Option<String>,
     /// Unix seconds when the transcription finished.
     pub timestamp: i64,
@@ -334,7 +479,8 @@ pub fn read_unread(path: &Path) -> Vec<UnreadEntry> {
 }
 
 /// Append `entry` (replacing any entry with the same id) and write the list
-/// atomically: a temporary file in the same directory, then a rename.
+/// atomically: a uniquely named temporary file in the same directory, then
+/// a rename over the list.
 pub fn append_unread(path: &Path, entry: UnreadEntry) -> std::io::Result<()> {
     let mut entries = read_unread(path);
     entries.retain(|e| e.id != entry.id);
@@ -342,19 +488,38 @@ pub fn append_unread(path: &Path, entry: UnreadEntry) -> std::io::Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(&entries)?)
 }
 
+/// `unread_history.<pid>.<nanos>.tmp` next to `path`, so concurrent writers
+/// never share a temporary file.
+fn temp_path_for(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.{}.{nanos}.tmp", std::process::id()))
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let tmp = temp_path_for(path);
+    let written = write_then_rename(&tmp, path, bytes);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)
+    written
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)
 }
 
 /// Mark a finished history entry unread for external companions.
@@ -442,7 +607,7 @@ pub fn downscale_bgra_to_rgb(
 /// Capture the whole monitor under the mouse cursor. Best effort.
 #[cfg(target_os = "windows")]
 pub fn capture_cursor_monitor() -> Option<Screenshot> {
-    match capture_cursor_monitor_inner() {
+    match gdi::capture_cursor_monitor() {
         Ok(shot) => Some(shot),
         Err(e) => {
             debug!("Context screenshot failed: {e}");
@@ -457,103 +622,163 @@ pub fn capture_cursor_monitor() -> Option<Screenshot> {
 }
 
 #[cfg(target_os = "windows")]
-fn capture_cursor_monitor_inner() -> Result<Screenshot, String> {
+mod gdi {
+    use super::Screenshot;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
         GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+        BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        SRCCOPY,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    // SAFETY: every handle is checked before use and released on every path;
-    // the DIB pixels are copied out before the bitmap is deleted.
-    unsafe {
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor).map_err(|e| e.to_string())?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return Err("GetMonitorInfoW failed".to_string());
+    /// The screen DC, released on drop.
+    struct ScreenDc(HDC);
+    impl Drop for ScreenDc {
+        fn drop(&mut self) {
+            // SAFETY: the DC came from GetDC(None) and is released once.
+            unsafe { ReleaseDC(None, self.0) };
         }
-        let rect = info.rcMonitor;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
-            return Err(format!("empty monitor rect {width}x{height}"));
-        }
+    }
 
-        let screen = GetDC(None);
-        if screen.is_invalid() {
-            return Err("GetDC failed".to_string());
+    /// A memory DC, deleted on drop.
+    struct MemoryDc(HDC);
+    impl Drop for MemoryDc {
+        fn drop(&mut self) {
+            // SAFETY: the DC came from CreateCompatibleDC and is deleted once,
+            // after every guard that selects into it has dropped.
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
         }
-        let memory = CreateCompatibleDC(Some(screen));
-        if memory.is_invalid() {
-            ReleaseDC(None, screen);
-            return Err("CreateCompatibleDC failed".to_string());
-        }
+    }
 
-        let bitmap_info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                // Negative height: top-down rows.
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+    /// A DIB section, deleted on drop.
+    struct Bitmap(HBITMAP);
+    impl Drop for Bitmap {
+        fn drop(&mut self) {
+            // SAFETY: the bitmap is deselected (Selection dropped first) and
+            // deleted once.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ::from(self.0));
+            }
+        }
+    }
+
+    /// A bitmap selected into a DC; restores the previous object on drop,
+    /// before the bitmap itself is deleted.
+    struct Selection {
+        dc: HDC,
+        previous: HGDIOBJ,
+    }
+    impl Drop for Selection {
+        fn drop(&mut self) {
+            // SAFETY: `previous` is what SelectObject returned for this DC.
+            unsafe {
+                SelectObject(self.dc, self.previous);
+            }
+        }
+    }
+
+    pub(super) fn capture_cursor_monitor() -> Result<Screenshot, String> {
+        // SAFETY: every handle is checked before use and owned by a guard.
+        // Guards drop in reverse order: the selection is restored before the
+        // bitmap is deleted, and both before the DCs go. The DIB pixels are
+        // read only after GdiFlush, while the bitmap is still alive.
+        unsafe {
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor).map_err(|e| e.to_string())?;
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let result = match CreateDIBSection(
-            Some(memory),
-            &bitmap_info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        ) {
-            Ok(bitmap) if !bits.is_null() => {
-                let previous = SelectObject(memory, HGDIOBJ::from(bitmap));
-                let copied = BitBlt(
-                    memory,
-                    0,
-                    0,
-                    width,
-                    height,
-                    Some(screen),
-                    rect.left,
-                    rect.top,
-                    SRCCOPY,
-                );
-                let shot = copied.map_err(|e| e.to_string()).map(|()| {
-                    let (w, h) = (width as usize, height as usize);
-                    let len = w * h * 4;
-                    let bgra = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
-                    Screenshot {
-                        width: w,
-                        height: h,
-                        bgra,
-                    }
-                });
-                SelectObject(memory, previous);
-                let _ = DeleteObject(HGDIOBJ::from(bitmap));
-                shot
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Err("GetMonitorInfoW failed".to_string());
             }
-            Ok(bitmap) => {
-                let _ = DeleteObject(HGDIOBJ::from(bitmap));
-                Err("CreateDIBSection returned no pixels".to_string())
+            let rect = info.rcMonitor;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return Err(format!("empty monitor rect {width}x{height}"));
             }
-            Err(e) => Err(e.to_string()),
-        };
-        let _ = DeleteDC(memory);
-        ReleaseDC(None, screen);
-        result
+
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return Err("GetDC failed".to_string());
+            }
+            let screen = ScreenDc(screen);
+            let memory = CreateCompatibleDC(Some(screen.0));
+            if memory.is_invalid() {
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let memory = MemoryDc(memory);
+
+            let bitmap_info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    // Negative height: top-down rows.
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                Some(memory.0),
+                &bitmap_info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .map_err(|e| e.to_string())?;
+            let bitmap = Bitmap(bitmap);
+            if bits.is_null() {
+                return Err("CreateDIBSection returned no pixels".to_string());
+            }
+
+            let previous = SelectObject(memory.0, HGDIOBJ::from(bitmap.0));
+            if previous.is_invalid() {
+                return Err("SelectObject failed".to_string());
+            }
+            let selection = Selection {
+                dc: memory.0,
+                previous,
+            };
+
+            BitBlt(
+                memory.0,
+                0,
+                0,
+                width,
+                height,
+                Some(screen.0),
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            )
+            .map_err(|e| e.to_string())?;
+            // Make sure GDI finished drawing into the DIB before reading it.
+            let _ = GdiFlush();
+
+            let (w, h) = (width as usize, height as usize);
+            let bgra = std::slice::from_raw_parts(bits as *const u8, w * h * 4).to_vec();
+            drop(selection);
+            drop(bitmap);
+            drop(memory);
+            drop(screen);
+            Ok(Screenshot {
+                width: w,
+                height: h,
+                bgra,
+            })
+        }
     }
 }
 
@@ -619,37 +844,76 @@ mod tests {
     #[test]
     fn stamps_are_unique_and_increasing() {
         let mut q = QueueState::new();
-        assert_eq!(q.next_stamp(100), 100);
-        assert_eq!(q.next_stamp(100), 101);
-        assert_eq!(q.next_stamp(100), 102);
-        assert_eq!(q.next_stamp(200), 200);
+        let free = |_| false;
+        assert_eq!(q.next_stamp(100, free), 100);
+        assert_eq!(q.next_stamp(100, free), 101);
+        assert_eq!(q.next_stamp(100, free), 102);
+        assert_eq!(q.next_stamp(200, free), 200);
+    }
+
+    #[test]
+    fn stamps_skip_files_already_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("handy-100.wav"), b"").expect("wav");
+        fs::write(dir.path().join("handy-101.png"), b"").expect("png");
+        let mut q = QueueState::new();
+        let stamp = q.next_stamp(100, |stamp| stem_taken(Some(dir.path()), stamp));
+        assert_eq!(
+            stamp, 102,
+            "an earlier run's recording must not be overwritten"
+        );
+    }
+
+    fn context(stem: &str) -> RecordingContext {
+        RecordingContext {
+            stem: stem.to_string(),
+            start_window: WindowFocus::Window(7),
+            stacked: false,
+            screenshot: None,
+        }
     }
 
     #[test]
     fn context_is_taken_only_by_its_session() {
         let mut q = QueueState::new();
-        let context = RecordingContext {
-            stem: "handy-1".to_string(),
-            start_window: Some(7),
-            stacked: false,
-            has_screenshot: true,
-        };
-        q.set_context(3, context.clone());
-        assert_eq!(q.take_context(2), None);
-        assert_eq!(q.take_context(3), Some(context));
-        assert_eq!(q.take_context(3), None);
+        assert!(q.set_context(3, context("handy-1")).is_none());
+        assert!(q.take_context(2).is_none());
+        assert_eq!(
+            q.take_context(3).map(|c| c.stem).as_deref(),
+            Some("handy-1")
+        );
+        assert!(q.take_context(3).is_none());
+    }
+
+    #[test]
+    fn a_new_recording_returns_the_stale_context() {
+        let mut q = QueueState::new();
+        q.set_context(1, context("handy-1"));
+        let stale = q.set_context(2, context("handy-2"));
+        assert_eq!(stale.map(|c| c.stem).as_deref(), Some("handy-1"));
     }
 
     #[test]
     fn auto_paste_needs_an_unstacked_job_and_the_same_window() {
-        assert!(should_auto_paste(false, Some(10), Some(10)));
-        assert!(!should_auto_paste(false, Some(10), Some(11)));
-        assert!(!should_auto_paste(true, Some(10), Some(10)));
-        assert!(!should_auto_paste(false, Some(10), None));
-        assert!(!should_auto_paste(false, None, Some(10)));
-        // Platforms that can't tell the focused window keep normal pasting.
-        assert!(should_auto_paste(false, None, None));
-        assert!(!should_auto_paste(true, None, None));
+        use WindowFocus::*;
+        assert!(should_auto_paste(false, Window(10), Window(10)));
+        assert!(!should_auto_paste(false, Window(10), Window(11)));
+        assert!(!should_auto_paste(true, Window(10), Window(10)));
+    }
+
+    #[test]
+    fn auto_paste_refuses_an_unknown_window() {
+        use WindowFocus::*;
+        assert!(!should_auto_paste(false, Unknown, Unknown));
+        assert!(!should_auto_paste(false, Window(10), Unknown));
+        assert!(!should_auto_paste(false, Unknown, Window(10)));
+    }
+
+    #[test]
+    fn auto_paste_keeps_working_where_focus_is_untracked() {
+        use WindowFocus::*;
+        assert!(should_auto_paste(false, Untracked, Untracked));
+        assert!(!should_auto_paste(true, Untracked, Untracked));
     }
 
     #[test]
@@ -658,22 +922,54 @@ mod tests {
             screenshot_file_name("handy-1796736877.wav"),
             "handy-1796736877.png"
         );
-        let context = RecordingContext {
-            stem: "handy-1796736877".to_string(),
-            start_window: None,
-            stacked: false,
-            has_screenshot: true,
-        };
-        assert_eq!(context.wav_file_name(), "handy-1796736877.wav");
         assert_eq!(
-            context.screenshot_file_name().as_deref(),
-            Some("handy-1796736877.png")
+            context("handy-1796736877").wav_file_name(),
+            "handy-1796736877.wav"
         );
-        let without = RecordingContext {
-            has_screenshot: false,
-            ..context
+    }
+
+    #[test]
+    fn written_screenshot_reports_its_file_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("handy-5.png");
+        let handle =
+            ScreenshotHandle::spawn(path, |p| fs::write(p, b"png").map_err(|e| e.to_string()));
+        let mut ctx = RecordingContext {
+            screenshot: handle,
+            ..context("handy-5")
         };
-        assert_eq!(without.screenshot_file_name(), None);
+        assert_eq!(ctx.screenshot_file_name().as_deref(), Some("handy-5.png"));
+    }
+
+    #[test]
+    fn failed_screenshot_has_no_file_name_and_no_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("handy-6.png");
+        let handle = ScreenshotHandle::spawn(path.clone(), |p| {
+            fs::write(p, b"partial").map_err(|e| e.to_string())?;
+            Err("encoder failed".to_string())
+        });
+        let mut ctx = RecordingContext {
+            screenshot: handle,
+            ..context("handy-6")
+        };
+        assert_eq!(ctx.screenshot_file_name(), None);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn discarding_a_cancelled_recording_removes_its_screenshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("handy-7.png");
+        let handle = ScreenshotHandle::spawn(path.clone(), |p| {
+            fs::write(p, b"png").map_err(|e| e.to_string())
+        })
+        .expect("spawn");
+        handle.discard();
+        assert!(
+            !path.exists(),
+            "a cancelled take leaves no screenshot behind"
+        );
     }
 
     fn entry(id: i64) -> UnreadEntry {
@@ -685,6 +981,14 @@ mod tests {
         }
     }
 
+    fn tmp_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count()
+    }
+
     #[test]
     fn unread_list_starts_empty_and_appends_in_order() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -693,10 +997,21 @@ mod tests {
         append_unread(&path, entry(1)).expect("append 1");
         append_unread(&path, entry(2)).expect("append 2");
         assert_eq!(read_unread(&path), vec![entry(1), entry(2)]);
-        assert!(
-            !dir.path().join("unread_history.json.tmp").exists(),
-            "the temporary file is renamed into place"
-        );
+        assert_eq!(tmp_files(dir.path()), 0, "temporary files are renamed away");
+    }
+
+    #[test]
+    fn unread_temp_file_is_unique_and_beside_the_list() {
+        let path = Path::new("data").join(UNREAD_HISTORY_FILE);
+        let tmp = temp_path_for(&path);
+        assert_eq!(tmp.parent(), path.parent());
+        let name = tmp
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let prefix = format!("unread_history.{}.", std::process::id());
+        assert!(name.starts_with(&prefix), "{name}");
+        assert!(name.ends_with(".tmp"), "{name}");
     }
 
     #[test]

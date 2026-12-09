@@ -507,6 +507,12 @@ impl TranscriptionManager {
         if self.job_active() {
             return;
         }
+        // Queued dictations still need the model; the last one to finish
+        // unloads it.
+        if crate::dictation_queue::has_pending_or_active() {
+            debug!("Keeping the model loaded for queued dictations ({context})");
+            return;
+        }
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
