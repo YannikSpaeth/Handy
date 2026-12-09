@@ -477,9 +477,22 @@ impl HistoryManager {
                     deleted_count += 1;
                 }
             }
+            self.remove_context_screenshot(file_name);
         }
 
         Ok(deleted_count)
+    }
+
+    /// Delete the screenshot taken when a recording started, if there is one.
+    fn remove_context_screenshot(&self, file_name: &str) {
+        let path = self
+            .recordings_dir
+            .join(crate::dictation_queue::screenshot_file_name(file_name));
+        if path.exists() {
+            if let Err(e) = fs::remove_file(&path) {
+                error!("Failed to delete screenshot for {}: {}", file_name, e);
+            }
+        }
     }
 
     fn cleanup_by_count(&self, limit: usize) -> Result<()> {
@@ -701,6 +714,7 @@ impl HistoryManager {
                     // Continue with database deletion even if file deletion fails
                 }
             }
+            self.remove_context_screenshot(&entry.file_name);
         }
 
         // Delete from database

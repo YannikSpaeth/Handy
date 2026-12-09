@@ -149,6 +149,11 @@ fn classify_busy_input(
 }
 
 /// Pipeline lifecycle.
+///
+/// `Processing` covers stopping capture and saving the WAV. A batch decode
+/// then runs on the background transcription queue (`dictation_queue`) and
+/// the pipeline drains right away, so the next recording can start while
+/// earlier ones transcribe. A live decode keeps it until the text is out.
 #[derive(Debug, PartialEq, Eq)]
 enum Stage {
     Idle,
@@ -1733,5 +1738,22 @@ mod tests {
             "held 400ms since the real key-down: must stop, not lock"
         );
         assert_eq!(state.stage, Stage::Processing);
+    }
+
+    /// Once a stopped recording is queued for background transcription the
+    /// pipeline drains, so the next press starts recording at once instead
+    /// of waiting for the decode.
+    #[test]
+    fn press_after_recording_is_queued_starts_immediately() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        drive_into_processing(&mut state, now);
+
+        assert!(state.on_processing_finished().is_none());
+        assert_eq!(state.stage, Stage::Idle);
+
+        let effect = state.on_input(toggle_input(true), now + Duration::from_millis(200));
+        assert!(matches!(effect, Some(Effect::Start { .. })));
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
     }
 }

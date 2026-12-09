@@ -508,6 +508,12 @@ impl TranscriptionManager {
         if self.job_active() {
             return;
         }
+        // Queued dictations still need the model; the last one to finish
+        // unloads it.
+        if crate::dictation_queue::has_pending_or_active() {
+            debug!("Keeping the model loaded for queued dictations ({context})");
+            return;
+        }
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
@@ -989,6 +995,17 @@ impl TranscriptionManager {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
         self.complete(started, samples, live)
+    }
+
+    /// Transcribe a queued recording in batch. Never touches the live stream,
+    /// which may belong to a newer recording by the time the job runs.
+    pub fn transcribe_queued_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
+        self.complete(Instant::now(), samples, None)
+    }
+
+    /// Whether a live decode is attached to the current recording.
+    pub fn has_live_session(&self) -> bool {
+        self.router.is_open()
     }
 
     /// The final text of one transcription, from its live result or else a

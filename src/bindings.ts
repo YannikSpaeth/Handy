@@ -1551,7 +1551,12 @@ export type TranscriptionOutcome =
 /**
  * Transcribing or pasting failed.
  */
-"failed"
+"failed" | 
+/**
+ * The text was saved to history without pasting: another dictation
+ * overlapped it or the focused window changed.
+ */
+"saved"
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
 export type VadBackend = "silero" | "earshot"
 export type WindowsMicrophonePermissionStatus = { supported: boolean; overall_access: PermissionAccess; device_access: PermissionAccess; app_access: PermissionAccess; desktop_app_access: PermissionAccess }
