@@ -230,10 +230,13 @@ pub fn cancel_current_operation(app: &AppHandle) {
     audio_manager.cancel_recording();
 
     // Abandon any live streaming transcription, and stop a transcription
-    // already in progress
+    // already in progress. Cancelling a new recording leaves the queued
+    // dictations it overlapped alone.
     let tm = app.state::<Arc<TranscriptionManager>>();
     tm.cancel_stream();
-    tm.cancel_transcription();
+    if !(recording_was_active && crate::dictation_queue::has_jobs()) {
+        tm.cancel_transcription();
+    }
 
     // Update tray icon and hide overlay
     set_tray_state(app, crate::tray::TrayIconState::Idle);

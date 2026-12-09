@@ -73,6 +73,15 @@ pub fn play_test_sound(app: &AppHandle, sound_type: SoundType) {
     }
 }
 
+/// Announce a dictation that finished in the background without pasting.
+/// Plays even with feedback sounds off: it is the only sign the text is ready.
+pub fn play_completion_sound(app: &AppHandle) {
+    let settings = settings::get_settings(app);
+    if let Some(path) = resolve_sound_path(app, &settings, SoundType::Start) {
+        play_sound_async(app, path);
+    }
+}
+
 fn play_sound_async(app: &AppHandle, path: PathBuf) {
     let app_handle = app.clone();
     thread::spawn(move || {

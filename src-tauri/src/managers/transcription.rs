@@ -990,6 +990,17 @@ impl TranscriptionManager {
         self.complete(started, samples, live)
     }
 
+    /// Transcribe a queued recording in batch. Never touches the live stream,
+    /// which may belong to a newer recording by the time the job runs.
+    pub fn transcribe_queued_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
+        self.complete(Instant::now(), samples, None)
+    }
+
+    /// Whether a live decode is attached to the current recording.
+    pub fn has_live_session(&self) -> bool {
+        self.router.is_open()
+    }
+
     /// The final text of one transcription, from its live result or else a
     /// batch run of `audio`. Every transcription finishes here.
     fn complete(
