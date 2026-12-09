@@ -665,6 +665,19 @@ pub fn show_transcribing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "transcribing");
 }
 
+/// Tells the transcribing overlay how long the transcription is expected to
+/// take, so it can count down. Queued on the main thread behind
+/// `show-overlay`, which resets any previous estimate.
+pub fn emit_transcription_eta(app_handle: &AppHandle, estimated_ms: u64) {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        let _ = handle.emit_to("recording_overlay", "transcription-eta", estimated_ms);
+    });
+}
+
 /// Shows the processing overlay window
 pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");

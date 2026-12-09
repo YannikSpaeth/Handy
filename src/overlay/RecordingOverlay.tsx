@@ -1,4 +1,4 @@
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
@@ -43,6 +43,16 @@ const OVERLAY_FADE_MS = 300;
 // 13px padding on each side, the 16px badge and its 7px gap.
 const NOTICE_PILL_CHROME = 49;
 
+// How often the transcription countdown re-reads the clock.
+const ETA_TICK_MS = 250;
+
+// Remaining time as mm:ss, rounded up so it reads 00:00 only once it's due.
+const fmtCountdown = (ms: number) => {
+  const total = Math.ceil(Math.max(0, ms) / 1000);
+  const minutes = String(Math.floor(total / 60)).padStart(2, "0");
+  return `${minutes}:${String(total % 60).padStart(2, "0")}`;
+};
+
 const RecordingOverlay: React.FC = () => {
   const { t } = useTranslation();
   const [isVisible, setIsVisible] = useState(false);
@@ -85,6 +95,11 @@ const RecordingOverlay: React.FC = () => {
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
   // Monotonic time the microphone became ready; null until then.
   const recordingStartedAtRef = useRef<number | null>(null);
+  // Expected end of the current transcription on the `performance.now()`
+  // clock, when the backend has a speed for this model; null hides the
+  // countdown.
+  const [etaDeadline, setEtaDeadline] = useState<number | null>(null);
+  const [etaRemaining, setEtaRemaining] = useState(0);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -104,6 +119,9 @@ const RecordingOverlay: React.FC = () => {
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
         clearTimeout(fadeTimerRef.current);
+        // Any estimate belongs to the previous state; a new one follows this
+        // event when the backend has one.
+        setEtaDeadline(null);
         if (!isNoticeState(overlayState)) setNotice(null);
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
@@ -144,6 +162,7 @@ const RecordingOverlay: React.FC = () => {
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
+        setEtaDeadline(null);
         // A notice keeps rendering while it fades. Dropping the transcript here
         // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
@@ -249,6 +268,42 @@ const RecordingOverlay: React.FC = () => {
     const id = setInterval(tick, 250);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
+
+  // Transcription estimate from the backend. Registration is async, so an
+  // unmount before it resolves unlistens as soon as it does.
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: UnlistenFn | undefined;
+    listen<number>("transcription-eta", (event) => {
+      // Read the clock here, not when React renders, so the countdown
+      // starts when the backend did.
+      setEtaDeadline(performance.now() + event.payload);
+      setEtaRemaining(event.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Transcription countdown. Each tick reads the clock rather than counting
+  // ticks, so a throttled or late timer never drifts; it stops at 00:00.
+  useEffect(() => {
+    if (etaDeadline === null || state !== "transcribing" || !isVisible) return;
+    const update = () => {
+      const remaining = Math.max(0, etaDeadline - performance.now());
+      setEtaRemaining(remaining);
+      return remaining;
+    };
+    if (update() === 0) return;
+    const id = setInterval(() => {
+      if (update() === 0) clearInterval(id);
+    }, ETA_TICK_MS);
+    return () => clearInterval(id);
+  }, [etaDeadline, state, isVisible]);
 
   // Stick to the bottom as text streams in — but only while pinned, so a user who
   // has scrolled up to read history isn't yanked back down by the next chunk.
@@ -364,14 +419,22 @@ const RecordingOverlay: React.FC = () => {
     </div>
   );
 
-  // spinner (left) | label (center) | cancel (right) — same 3-zone grid as the
-  // listening row, so the label is centered.
-  const workingRow = (label: string, showCancel: boolean) => (
+  // spinner (left) | label (center) | cancel (right) - same 3-zone grid as the
+  // listening row, so the label is centered. A countdown, when known, sits
+  // beside the label.
+  const workingRow = (label: string, showCancel: boolean, eta?: string) => (
     <div className="sbase">
       <div className="sbase-l">
         <span className="sspinner" />
       </div>
-      <span className="swork-label">{label}</span>
+      {eta === undefined ? (
+        <span className="swork-label">{label}</span>
+      ) : (
+        <span className="swork">
+          <span className="swork-label">{label}</span>
+          <span className="seta">{eta}</span>
+        </span>
+      )}
       <div className="sbase-r">{showCancel && cancelBtn}</div>
     </div>
   );
@@ -474,6 +537,10 @@ const RecordingOverlay: React.FC = () => {
   const working = state === "transcribing" || state === "processing";
   const workLabel =
     state === "processing" ? t("overlay.processing") : transcribingLabel;
+  const eta =
+    state === "transcribing" && etaDeadline !== null
+      ? fmtCountdown(etaRemaining)
+      : undefined;
 
   return (
     <div
@@ -489,7 +556,7 @@ const RecordingOverlay: React.FC = () => {
         {shownNotice
           ? noticeRow
           : working
-            ? workingRow(workLabel, true)
+            ? workingRow(workLabel, true, eta)
             : listeningRow(false, true, true)}
       </div>
     </div>

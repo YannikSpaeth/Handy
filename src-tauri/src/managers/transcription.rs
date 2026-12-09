@@ -36,6 +36,7 @@ use tauri_specta::Event;
 use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
 
 mod chunked;
+pub mod eta;
 mod job;
 mod live;
 pub mod policy;
@@ -1067,7 +1068,29 @@ impl TranscriptionManager {
         let mark = self.engine.cancel_mark();
         self.touch_activity();
         let batch = self.batch_context(&audio)?;
-        self.transcribe_cpp(mark, batch, audio)
+        // Only now are the model and backend that will run this known, and
+        // the timing below covers the decode alone, not the load wait.
+        let key = eta::speed_key(&batch.active_model, &batch.info.backend);
+        let backend = batch.info.backend.clone();
+        let audio_secs = audio.len() as f64 / 16_000.0;
+        if overlay::is_session_showing() {
+            let speeds = eta::load_speeds(&self.app_handle);
+            if let Some(estimated_ms) = eta::estimate_ms(&speeds, &key, audio_secs) {
+                overlay::emit_transcription_eta(&self.app_handle, estimated_ms);
+            }
+        }
+        let started = Instant::now();
+        let outcome = self.transcribe_cpp(mark, batch, audio)?;
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        // A GPU fallback mid-run folds a reload into the timing and changes
+        // the backend, so that run says nothing reliable about either.
+        if self.current_backend().as_deref() == Some(backend.as_str()) {
+            let mut speeds = eta::load_speeds(&self.app_handle);
+            if eta::record_sample(&mut speeds, &key, audio_secs, elapsed_secs) {
+                eta::save_speeds(&self.app_handle, &speeds);
+            }
+        }
+        Ok(outcome)
     }
 
     /// Waits out any model load, then reads what a batch transcription of
