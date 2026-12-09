@@ -37,12 +37,7 @@ pub fn speed_key(model_id: &str, backend: &str) -> String {
 
 /// Folds one measured transcription into `speeds`. Returns whether it was
 /// used; too-short clips and implausible timings are ignored.
-pub fn record_sample(
-    speeds: &mut SpeedMap,
-    key: &str,
-    audio_secs: f64,
-    elapsed_secs: f64,
-) -> bool {
+pub fn record_sample(speeds: &mut SpeedMap, key: &str, audio_secs: f64, elapsed_secs: f64) -> bool {
     if !audio_secs.is_finite() || !elapsed_secs.is_finite() {
         return false;
     }
