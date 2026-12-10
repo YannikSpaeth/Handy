@@ -310,7 +310,10 @@
   /* Equal side columns (min 22px to hold the cancel button) keep the center item
      — waveform or label — centered whether the pill is at min width or content-
      sized. */
-  grid-template-columns: minmax(22px, 1fr) minmax(0, auto) minmax(min-content, 1fr);
+  grid-template-columns: minmax(22px, 1fr) minmax(0, auto) minmax(
+      min-content,
+      1fr
+    );
   align-items: center;
 }
 .sbase-l {
