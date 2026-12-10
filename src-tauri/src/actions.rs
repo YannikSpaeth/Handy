@@ -1134,9 +1134,11 @@ impl QueuedJob {
         // owns the screen; otherwise the text could land in whatever window
         // has focus now. Decided right before pasting.
         let was_stacked = dictation_queue::is_stacked(self.job_id);
+        let copy_only = dictation_queue::is_copy_only(self.job_id);
         let current_window = dictation_queue::foreground_window();
         let paste = self.owns_ui()
             && dictation_queue::should_auto_paste(
+                copy_only,
                 was_stacked,
                 self.context.start_window,
                 current_window,
@@ -1145,9 +1147,15 @@ impl QueuedJob {
             self.paste(final_text, processed.post_process_failed);
         } else {
             debug!(
-                "Not pasting (stacked: {was_stacked}, start: {:?}, now: {:?})",
+                "Not pasting (copy-only: {copy_only}, stacked: {was_stacked}, \
+                 start: {:?}, now: {:?})",
                 self.context.start_window, current_window
             );
+            if copy_only {
+                if let Err(e) = crate::clipboard::copy_text(&self.app, &final_text) {
+                    warn!("Couldn't copy the transcript to the clipboard: {e}");
+                }
+            }
             self.finish_unpasted(entry);
         }
     }

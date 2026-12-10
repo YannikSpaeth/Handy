@@ -984,7 +984,8 @@
   "overlay": {
     "transcribing": "Տառադարձվում է…",
     "processing": "Մշակվում է…",
-    "loadingModel": "Բեռնվում է մոդելը…"
+    "loadingModel": "Բեռնվում է մոդելը…",
+    "copyOnly": "Copy only, don't paste"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}}-ը կարող է արգելափակել 1 դյուրանցում",

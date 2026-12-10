@@ -576,6 +576,13 @@ async isNoTrayFlagSet() : Promise<boolean> {
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
+/**
+ * Skip pasting the transcribing dictation; its text is copied instead.
+ * Returns whether the skip is now on (false when nothing is transcribing).
+ */
+async setActiveTranscriptionCopyOnly(enabled: boolean) : Promise<boolean> {
+    return await TAURI_INVOKE("set_active_transcription_copy_only", { enabled });
+},
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
 },

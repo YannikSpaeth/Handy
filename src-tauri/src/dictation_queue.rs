@@ -174,6 +174,7 @@ pub struct QueueState {
     next_job: JobId,
     pending: VecDeque<JobId>,
     stacked: HashSet<JobId>,
+    copy_only: HashSet<JobId>,
     last_stamp: i64,
     current: Option<(u64, RecordingContext)>,
 }
@@ -222,6 +223,25 @@ impl QueueState {
     pub fn finish(&mut self, id: JobId) {
         self.pending.retain(|&job| job != id);
         self.stacked.remove(&id);
+        self.copy_only.remove(&id);
+    }
+
+    /// Mark the job now transcribing (the queue's head) as copy-only, or clear
+    /// the mark. Returns the new state, or false when no job is active.
+    pub fn set_active_copy_only(&mut self, enabled: bool) -> bool {
+        let Some(&id) = self.pending.front() else {
+            return false;
+        };
+        if enabled {
+            self.copy_only.insert(id);
+        } else {
+            self.copy_only.remove(&id);
+        }
+        enabled
+    }
+
+    pub fn is_copy_only(&self, id: JobId) -> bool {
+        self.copy_only.contains(&id)
     }
 
     pub fn pending_count(&self) -> usize {
@@ -265,15 +285,17 @@ fn with_queue<T>(f: impl FnOnce(&mut QueueState) -> T) -> T {
     f(&mut guard)
 }
 
-/// Whether to paste a finished job into the focused app. Never for a stacked
-/// job, and only when the window focused at the start provably still has
-/// focus. Where focus is tracked, an unknown window is never a match.
+/// Whether to paste a finished job into the focused app. Never for a
+/// copy-only or stacked job, and only when the window focused at the start
+/// provably still has focus. Where focus is tracked, an unknown window is
+/// never a match.
 pub fn should_auto_paste(
+    copy_only: bool,
     was_stacked: bool,
     start_window: WindowFocus,
     current_window: WindowFocus,
 ) -> bool {
-    if was_stacked {
+    if copy_only || was_stacked {
         return false;
     }
     match (start_window, current_window) {
@@ -370,6 +392,15 @@ pub fn finish(app: &AppHandle, id: JobId) {
 
 pub fn is_stacked(id: JobId) -> bool {
     with_queue(|q| q.is_stacked(id))
+}
+
+/// Skip the auto-paste of the transcribing job. False when none is active.
+pub fn set_active_copy_only(enabled: bool) -> bool {
+    with_queue(|q| q.set_active_copy_only(enabled))
+}
+
+pub fn is_copy_only(id: JobId) -> bool {
+    with_queue(|q| q.is_copy_only(id))
 }
 
 /// Whether any dictation is queued or transcribing.
@@ -896,24 +927,60 @@ mod tests {
     #[test]
     fn auto_paste_needs_an_unstacked_job_and_the_same_window() {
         use WindowFocus::*;
-        assert!(should_auto_paste(false, Window(10), Window(10)));
-        assert!(!should_auto_paste(false, Window(10), Window(11)));
-        assert!(!should_auto_paste(true, Window(10), Window(10)));
+        assert!(should_auto_paste(false, false, Window(10), Window(10)));
+        assert!(!should_auto_paste(false, false, Window(10), Window(11)));
+        assert!(!should_auto_paste(false, true, Window(10), Window(10)));
+    }
+
+    #[test]
+    fn copy_only_never_pastes_even_when_the_window_matches() {
+        use WindowFocus::*;
+        assert!(!should_auto_paste(true, false, Window(10), Window(10)));
+        assert!(!should_auto_paste(true, false, Untracked, Untracked));
+    }
+
+    #[test]
+    fn copy_only_marks_the_active_job_and_clears() {
+        let mut q = QueueState::new();
+        let a = q.enqueue(false);
+        let b = q.enqueue(false);
+        assert!(q.set_active_copy_only(true));
+        assert!(q.is_copy_only(a));
+        assert!(!q.is_copy_only(b));
+        assert!(!q.set_active_copy_only(false));
+        assert!(!q.is_copy_only(a));
+    }
+
+    #[test]
+    fn copy_only_without_an_active_job_is_refused() {
+        let mut q = QueueState::new();
+        assert!(!q.set_active_copy_only(true));
+    }
+
+    #[test]
+    fn copy_only_ends_with_its_job() {
+        let mut q = QueueState::new();
+        let a = q.enqueue(false);
+        q.set_active_copy_only(true);
+        q.finish(a);
+        let b = q.enqueue(false);
+        assert!(!q.is_copy_only(a));
+        assert!(!q.is_copy_only(b));
     }
 
     #[test]
     fn auto_paste_refuses_an_unknown_window() {
         use WindowFocus::*;
-        assert!(!should_auto_paste(false, Unknown, Unknown));
-        assert!(!should_auto_paste(false, Window(10), Unknown));
-        assert!(!should_auto_paste(false, Unknown, Window(10)));
+        assert!(!should_auto_paste(false, false, Unknown, Unknown));
+        assert!(!should_auto_paste(false, false, Window(10), Unknown));
+        assert!(!should_auto_paste(false, false, Unknown, Window(10)));
     }
 
     #[test]
     fn auto_paste_keeps_working_where_focus_is_untracked() {
         use WindowFocus::*;
-        assert!(should_auto_paste(false, Untracked, Untracked));
-        assert!(!should_auto_paste(true, Untracked, Untracked));
+        assert!(should_auto_paste(false, false, Untracked, Untracked));
+        assert!(!should_auto_paste(false, true, Untracked, Untracked));
     }
 
     #[test]

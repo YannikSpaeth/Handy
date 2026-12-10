@@ -70,6 +70,8 @@ const RecordingOverlay: React.FC = () => {
   const [phase, setPhase] = useState<StreamPhase>("listening");
   const [workKind, setWorkKind] = useState<StreamWorkKind>("transcribing");
   const [elapsed, setElapsed] = useState(0);
+  // Skip pasting the dictation being transcribed; reset for every overlay run.
+  const [copyOnly, setCopyOnly] = useState(false);
   // Bumped on each new streaming session so the Live card remounts fresh (replays
   // the pop-in, and never animates in from the previous panel's open size).
   const [session, setSession] = useState(0);
@@ -106,6 +108,9 @@ const RecordingOverlay: React.FC = () => {
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
         // them would overwrite that event and leave the overlay stuck arming.
+        if (overlayState !== "processing" && !isNoticeState(overlayState)) {
+          setCopyOnly(false);
+        }
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
           smoothedLevelsRef.current = Array(16).fill(0);
@@ -140,6 +145,7 @@ const RecordingOverlay: React.FC = () => {
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
+        setCopyOnly(false);
         // A notice keeps rendering while it fades. Dropping the transcript here
         // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
@@ -310,6 +316,45 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
+  const toggleCopyOnly = async () => {
+    const next = !copyOnly;
+    try {
+      setCopyOnly(await commands.setActiveTranscriptionCopyOnly(next));
+    } catch {
+      // Keep the previous state if the backend can't be reached.
+    }
+  };
+
+  const copyOnlyBtn = (
+    <button
+      className={`sx scopy ${copyOnly ? "active" : ""}`}
+      title={t("overlay.copyOnly")}
+      aria-label={t("overlay.copyOnly")}
+      aria-pressed={copyOnly}
+      onClick={toggleCopyOnly}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <rect
+          x="3"
+          y="4"
+          width="10"
+          height="10"
+          rx="1.5"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+        />
+        <path
+          d="M6 4 V3 H10 V4"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
+  );
+
   // dot (left) | waveform (center) | timer + cancel (right) — same structure for
   // pill & panel, so the Live morph is a pure width change.
   const listeningRow = (showTimer: boolean, showCancel: boolean) => (
@@ -326,14 +371,22 @@ const RecordingOverlay: React.FC = () => {
   );
 
   // spinner (left) | label (center) | cancel (right) — same 3-zone grid as the
-  // listening row, so the label is centered.
-  const workingRow = (label: string, showCancel: boolean) => (
+  // listening row, so the label is centered. While transcribing, a copy-only
+  // toggle sits beside cancel.
+  const workingRow = (
+    label: string,
+    showCancel: boolean,
+    showCopyOnly = false,
+  ) => (
     <div className="sbase">
       <div className="sbase-l">
         <span className="sspinner" />
       </div>
       <span className="swork-label">{label}</span>
-      <div className="sbase-r">{showCancel && cancelBtn}</div>
+      <div className="sbase-r">
+        {showCopyOnly && copyOnlyBtn}
+        {showCancel && cancelBtn}
+      </div>
     </div>
   );
 
@@ -422,6 +475,7 @@ const RecordingOverlay: React.FC = () => {
                     ? t("overlay.processing")
                     : transcribingLabel,
                   true,
+                  true,
                 )
               : listeningRow(open, true)}
         </div>
@@ -450,7 +504,7 @@ const RecordingOverlay: React.FC = () => {
         {shownNotice
           ? noticeRow
           : working
-            ? workingRow(workLabel, true)
+            ? workingRow(workLabel, true, state === "transcribing")
             : listeningRow(false, true)}
       </div>
     </div>
