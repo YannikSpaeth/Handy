@@ -175,6 +175,7 @@ pub struct QueueState {
     pending: VecDeque<JobId>,
     stacked: HashSet<JobId>,
     copy_only: HashSet<JobId>,
+    decided: HashSet<JobId>,
     last_stamp: i64,
     current: Option<(u64, RecordingContext)>,
 }
@@ -224,14 +225,20 @@ impl QueueState {
         self.pending.retain(|&job| job != id);
         self.stacked.remove(&id);
         self.copy_only.remove(&id);
+        self.decided.remove(&id);
     }
 
     /// Mark the job now transcribing (the queue's head) as copy-only, or clear
-    /// the mark. Returns the new state, or false when no job is active.
+    /// the mark. Returns the state in force afterwards: the requested one, or
+    /// the unchanged one once the output decision is locked or when no job is
+    /// active (false).
     pub fn set_active_copy_only(&mut self, enabled: bool) -> bool {
         let Some(&id) = self.pending.front() else {
             return false;
         };
+        if self.decided.contains(&id) {
+            return self.copy_only.contains(&id);
+        }
         if enabled {
             self.copy_only.insert(id);
         } else {
@@ -240,7 +247,15 @@ impl QueueState {
         enabled
     }
 
-    pub fn is_copy_only(&self, id: JobId) -> bool {
+    /// Commit `id`'s output decision: the copy-only state can no longer
+    /// change. Returns whether the job is copy-only.
+    pub fn lock_decision(&mut self, id: JobId) -> bool {
+        self.decided.insert(id);
+        self.copy_only.contains(&id)
+    }
+
+    #[cfg(test)]
+    fn is_copy_only(&self, id: JobId) -> bool {
         self.copy_only.contains(&id)
     }
 
@@ -394,13 +409,15 @@ pub fn is_stacked(id: JobId) -> bool {
     with_queue(|q| q.is_stacked(id))
 }
 
-/// Skip the auto-paste of the transcribing job. False when none is active.
+/// Skip the auto-paste of the transcribing job. Returns the state in force:
+/// false when none is active, unchanged once its output decision is locked.
 pub fn set_active_copy_only(enabled: bool) -> bool {
     with_queue(|q| q.set_active_copy_only(enabled))
 }
 
-pub fn is_copy_only(id: JobId) -> bool {
-    with_queue(|q| q.is_copy_only(id))
+/// Commit the job's output decision; whether it is copy-only.
+pub fn lock_decision(id: JobId) -> bool {
+    with_queue(|q| q.lock_decision(id))
 }
 
 /// Whether any dictation is queued or transcribing.
@@ -955,6 +972,22 @@ mod tests {
     fn copy_only_without_an_active_job_is_refused() {
         let mut q = QueueState::new();
         assert!(!q.set_active_copy_only(true));
+    }
+
+    #[test]
+    fn copy_only_cannot_change_once_the_decision_is_locked() {
+        let mut q = QueueState::new();
+        let a = q.enqueue(false);
+        assert!(!q.lock_decision(a));
+        assert!(!q.set_active_copy_only(true));
+        assert!(!q.is_copy_only(a));
+
+        let b = q.enqueue(false);
+        q.finish(a);
+        assert!(q.set_active_copy_only(true));
+        assert!(q.lock_decision(b));
+        assert!(q.set_active_copy_only(false), "the locked state is reported");
+        assert!(q.is_copy_only(b));
     }
 
     #[test]

@@ -27,8 +27,9 @@
   --ov-rest-w: 172px; /* resting compact pill (minimal, recording) -- roomy enough
                          for the English working label before the grow starts */
   --ov-pill-w: 184px; /* base width / Live pill before it opens or collapses */
-  --ov-work-w: 216px; /* working pill (transcribing / polishing) -- wide enough to
-                         center longer labels; shared by Live (collapsed) + minimal */
+  --ov-work-w: 240px; /* working pill (transcribing / polishing) -- wide enough to
+                         center longer labels plus the copy-only and cancel buttons;
+                         shared by Live (collapsed) + minimal */
   --ov-open-w: 392px; /* Live panel, expanded */
   --ov-base-h: 40px; /* control-row height (.sbase) */
   --ov-cap-max-h: 64px; /* max height of the scrolling live-text region */
@@ -309,7 +310,7 @@
   /* Equal side columns (min 22px to hold the cancel button) keep the center item
      — waveform or label — centered whether the pill is at min width or content-
      sized. */
-  grid-template-columns: minmax(22px, 1fr) auto minmax(22px, 1fr);
+  grid-template-columns: minmax(22px, 1fr) minmax(0, auto) minmax(min-content, 1fr);
   align-items: center;
 }
 .sbase-l {
@@ -321,6 +322,7 @@
 .sbase-r {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 10px;
   justify-self: end;
 }

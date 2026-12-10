@@ -72,6 +72,8 @@ const RecordingOverlay: React.FC = () => {
   const [elapsed, setElapsed] = useState(0);
   // Skip pasting the dictation being transcribed; reset for every overlay run.
   const [copyOnly, setCopyOnly] = useState(false);
+  // Bumped on every show/hide so late copy-only replies can be recognised.
+  const overlayRunRef = useRef(0);
   // Bumped on each new streaming session so the Live card remounts fresh (replays
   // the pop-in, and never animates in from the previous panel's open size).
   const [session, setSession] = useState(0);
@@ -104,6 +106,7 @@ const RecordingOverlay: React.FC = () => {
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
         clearTimeout(fadeTimerRef.current);
+        overlayRunRef.current += 1;
         if (!isNoticeState(overlayState)) setNotice(null);
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
@@ -146,6 +149,7 @@ const RecordingOverlay: React.FC = () => {
         setIsVisible(false);
         setCaptureReady(false);
         setCopyOnly(false);
+        overlayRunRef.current += 1;
         // A notice keeps rendering while it fades. Dropping the transcript here
         // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
@@ -318,8 +322,11 @@ const RecordingOverlay: React.FC = () => {
 
   const toggleCopyOnly = async () => {
     const next = !copyOnly;
+    const run = overlayRunRef.current;
     try {
-      setCopyOnly(await commands.setActiveTranscriptionCopyOnly(next));
+      const applied = await commands.setActiveTranscriptionCopyOnly(next);
+      // A reply that lands after the overlay moved on belongs to an old run.
+      if (run === overlayRunRef.current) setCopyOnly(applied);
     } catch {
       // Keep the previous state if the backend can't be reached.
     }
