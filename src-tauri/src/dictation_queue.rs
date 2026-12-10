@@ -986,7 +986,10 @@ mod tests {
         q.finish(a);
         assert!(q.set_active_copy_only(true));
         assert!(q.lock_decision(b));
-        assert!(q.set_active_copy_only(false), "the locked state is reported");
+        assert!(
+            q.set_active_copy_only(false),
+            "the locked state is reported"
+        );
         assert!(q.is_copy_only(b));
     }
 
