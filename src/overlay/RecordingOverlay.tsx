@@ -80,6 +80,10 @@ const RecordingOverlay: React.FC = () => {
   const [phase, setPhase] = useState<StreamPhase>("listening");
   const [workKind, setWorkKind] = useState<StreamWorkKind>("transcribing");
   const [elapsed, setElapsed] = useState(0);
+  // Skip pasting the dictation being transcribed; reset for every overlay run.
+  const [copyOnly, setCopyOnly] = useState(false);
+  // Bumped on every show/hide so late copy-only replies can be recognised.
+  const overlayRunRef = useRef(0);
   // Bumped on each new streaming session so the Live card remounts fresh (replays
   // the pop-in, and never animates in from the previous panel's open size).
   const [session, setSession] = useState(0);
@@ -122,10 +126,14 @@ const RecordingOverlay: React.FC = () => {
         // Any estimate belongs to the previous state; a new one follows this
         // event when the backend has one.
         setEtaDeadline(null);
+        overlayRunRef.current += 1;
         if (!isNoticeState(overlayState)) setNotice(null);
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
         // them would overwrite that event and leave the overlay stuck arming.
+        if (overlayState !== "processing" && !isNoticeState(overlayState)) {
+          setCopyOnly(false);
+        }
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
           setElapsed(0);
@@ -163,6 +171,8 @@ const RecordingOverlay: React.FC = () => {
         setIsVisible(false);
         setCaptureReady(false);
         setEtaDeadline(null);
+        setCopyOnly(false);
+        overlayRunRef.current += 1;
         // A notice keeps rendering while it fades. Dropping the transcript here
         // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
@@ -394,7 +404,49 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
-  // dot or timer (left) | waveform (center) | timer + cancel (right) — same
+  const toggleCopyOnly = async () => {
+    const next = !copyOnly;
+    const run = overlayRunRef.current;
+    try {
+      const applied = await commands.setActiveTranscriptionCopyOnly(next);
+      // A reply that lands after the overlay moved on belongs to an old run.
+      if (run === overlayRunRef.current) setCopyOnly(applied);
+    } catch {
+      // Keep the previous state if the backend can't be reached.
+    }
+  };
+
+  const copyOnlyBtn = (
+    <button
+      className={`sx scopy ${copyOnly ? "active" : ""}`}
+      title={t("overlay.copyOnly")}
+      aria-label={t("overlay.copyOnly")}
+      aria-pressed={copyOnly}
+      onClick={toggleCopyOnly}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <rect
+          x="3"
+          y="4"
+          width="10"
+          height="10"
+          rx="1.5"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+        />
+        <path
+          d="M6 4 V3 H10 V4"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
+  );
+
+  // dot or timer (left) | waveform (center) | timer + cancel (right) - same
   // structure for pill & panel, so the Live morph is a pure width change.
   const listeningRow = (
     showTimer: boolean,
@@ -421,8 +473,13 @@ const RecordingOverlay: React.FC = () => {
 
   // spinner (left) | label (center) | cancel (right) - same 3-zone grid as the
   // listening row, so the label is centered. A countdown, when known, sits
-  // beside the label.
-  const workingRow = (label: string, showCancel: boolean, eta?: string) => (
+  // beside the label. While transcribing, a copy-only toggle sits beside cancel.
+  const workingRow = (
+    label: string,
+    showCancel: boolean,
+    showCopyOnly = false,
+    eta?: string,
+  ) => (
     <div className="sbase">
       <div className="sbase-l">
         <span className="sspinner" />
@@ -435,7 +492,10 @@ const RecordingOverlay: React.FC = () => {
           <span className="seta">{eta}</span>
         </span>
       )}
-      <div className="sbase-r">{showCancel && cancelBtn}</div>
+      <div className="sbase-r">
+        {showCopyOnly && copyOnlyBtn}
+        {showCancel && cancelBtn}
+      </div>
     </div>
   );
 
@@ -524,6 +584,7 @@ const RecordingOverlay: React.FC = () => {
                     ? t("overlay.processing")
                     : transcribingLabel,
                   true,
+                  true,
                 )
               : listeningRow(open, true)}
         </div>
@@ -556,7 +617,7 @@ const RecordingOverlay: React.FC = () => {
         {shownNotice
           ? noticeRow
           : working
-            ? workingRow(workLabel, true, eta)
+            ? workingRow(workLabel, true, state === "transcribing", eta)
             : listeningRow(false, true, true)}
       </div>
     </div>

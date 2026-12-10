@@ -174,6 +174,8 @@ pub struct QueueState {
     next_job: JobId,
     pending: VecDeque<JobId>,
     stacked: HashSet<JobId>,
+    copy_only: HashSet<JobId>,
+    decided: HashSet<JobId>,
     last_stamp: i64,
     current: Option<(u64, RecordingContext)>,
 }
@@ -222,6 +224,39 @@ impl QueueState {
     pub fn finish(&mut self, id: JobId) {
         self.pending.retain(|&job| job != id);
         self.stacked.remove(&id);
+        self.copy_only.remove(&id);
+        self.decided.remove(&id);
+    }
+
+    /// Mark the job now transcribing (the queue's head) as copy-only, or clear
+    /// the mark. Returns the state in force afterwards: the requested one, or
+    /// the unchanged one once the output decision is locked or when no job is
+    /// active (false).
+    pub fn set_active_copy_only(&mut self, enabled: bool) -> bool {
+        let Some(&id) = self.pending.front() else {
+            return false;
+        };
+        if self.decided.contains(&id) {
+            return self.copy_only.contains(&id);
+        }
+        if enabled {
+            self.copy_only.insert(id);
+        } else {
+            self.copy_only.remove(&id);
+        }
+        enabled
+    }
+
+    /// Commit `id`'s output decision: the copy-only state can no longer
+    /// change. Returns whether the job is copy-only.
+    pub fn lock_decision(&mut self, id: JobId) -> bool {
+        self.decided.insert(id);
+        self.copy_only.contains(&id)
+    }
+
+    #[cfg(test)]
+    fn is_copy_only(&self, id: JobId) -> bool {
+        self.copy_only.contains(&id)
     }
 
     pub fn pending_count(&self) -> usize {
@@ -265,15 +300,17 @@ fn with_queue<T>(f: impl FnOnce(&mut QueueState) -> T) -> T {
     f(&mut guard)
 }
 
-/// Whether to paste a finished job into the focused app. Never for a stacked
-/// job, and only when the window focused at the start provably still has
-/// focus. Where focus is tracked, an unknown window is never a match.
+/// Whether to paste a finished job into the focused app. Never for a
+/// copy-only or stacked job, and only when the window focused at the start
+/// provably still has focus. Where focus is tracked, an unknown window is
+/// never a match.
 pub fn should_auto_paste(
+    copy_only: bool,
     was_stacked: bool,
     start_window: WindowFocus,
     current_window: WindowFocus,
 ) -> bool {
-    if was_stacked {
+    if copy_only || was_stacked {
         return false;
     }
     match (start_window, current_window) {
@@ -370,6 +407,17 @@ pub fn finish(app: &AppHandle, id: JobId) {
 
 pub fn is_stacked(id: JobId) -> bool {
     with_queue(|q| q.is_stacked(id))
+}
+
+/// Skip the auto-paste of the transcribing job. Returns the state in force:
+/// false when none is active, unchanged once its output decision is locked.
+pub fn set_active_copy_only(enabled: bool) -> bool {
+    with_queue(|q| q.set_active_copy_only(enabled))
+}
+
+/// Commit the job's output decision; whether it is copy-only.
+pub fn lock_decision(id: JobId) -> bool {
+    with_queue(|q| q.lock_decision(id))
 }
 
 /// Whether any dictation is queued or transcribing.
@@ -896,24 +944,79 @@ mod tests {
     #[test]
     fn auto_paste_needs_an_unstacked_job_and_the_same_window() {
         use WindowFocus::*;
-        assert!(should_auto_paste(false, Window(10), Window(10)));
-        assert!(!should_auto_paste(false, Window(10), Window(11)));
-        assert!(!should_auto_paste(true, Window(10), Window(10)));
+        assert!(should_auto_paste(false, false, Window(10), Window(10)));
+        assert!(!should_auto_paste(false, false, Window(10), Window(11)));
+        assert!(!should_auto_paste(false, true, Window(10), Window(10)));
+    }
+
+    #[test]
+    fn copy_only_never_pastes_even_when_the_window_matches() {
+        use WindowFocus::*;
+        assert!(!should_auto_paste(true, false, Window(10), Window(10)));
+        assert!(!should_auto_paste(true, false, Untracked, Untracked));
+    }
+
+    #[test]
+    fn copy_only_marks_the_active_job_and_clears() {
+        let mut q = QueueState::new();
+        let a = q.enqueue(false);
+        let b = q.enqueue(false);
+        assert!(q.set_active_copy_only(true));
+        assert!(q.is_copy_only(a));
+        assert!(!q.is_copy_only(b));
+        assert!(!q.set_active_copy_only(false));
+        assert!(!q.is_copy_only(a));
+    }
+
+    #[test]
+    fn copy_only_without_an_active_job_is_refused() {
+        let mut q = QueueState::new();
+        assert!(!q.set_active_copy_only(true));
+    }
+
+    #[test]
+    fn copy_only_cannot_change_once_the_decision_is_locked() {
+        let mut q = QueueState::new();
+        let a = q.enqueue(false);
+        assert!(!q.lock_decision(a));
+        assert!(!q.set_active_copy_only(true));
+        assert!(!q.is_copy_only(a));
+
+        let b = q.enqueue(false);
+        q.finish(a);
+        assert!(q.set_active_copy_only(true));
+        assert!(q.lock_decision(b));
+        assert!(
+            q.set_active_copy_only(false),
+            "the locked state is reported"
+        );
+        assert!(q.is_copy_only(b));
+    }
+
+    #[test]
+    fn copy_only_ends_with_its_job() {
+        let mut q = QueueState::new();
+        let a = q.enqueue(false);
+        q.set_active_copy_only(true);
+        q.finish(a);
+        let b = q.enqueue(false);
+        assert!(!q.is_copy_only(a));
+        assert!(!q.is_copy_only(b));
     }
 
     #[test]
     fn auto_paste_refuses_an_unknown_window() {
         use WindowFocus::*;
-        assert!(!should_auto_paste(false, Unknown, Unknown));
-        assert!(!should_auto_paste(false, Window(10), Unknown));
-        assert!(!should_auto_paste(false, Unknown, Window(10)));
+        assert!(!should_auto_paste(false, false, Unknown, Unknown));
+        assert!(!should_auto_paste(false, false, Window(10), Unknown));
+        assert!(!should_auto_paste(false, false, Unknown, Window(10)));
     }
 
     #[test]
     fn auto_paste_keeps_working_where_focus_is_untracked() {
         use WindowFocus::*;
-        assert!(should_auto_paste(false, Untracked, Untracked));
-        assert!(!should_auto_paste(true, Untracked, Untracked));
+        assert!(should_auto_paste(false, false, Untracked, Untracked));
+        assert!(!should_auto_paste(false, true, Untracked, Untracked));
     }
 
     #[test]

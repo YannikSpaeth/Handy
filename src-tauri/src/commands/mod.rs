@@ -16,6 +16,14 @@ pub fn cancel_operation(app: AppHandle) {
     cancel_current_operation(&app);
 }
 
+/// Skip pasting the transcribing dictation; its text is copied instead.
+/// Returns whether the skip is now on (false when nothing is transcribing).
+#[tauri::command]
+#[specta::specta]
+pub fn set_active_transcription_copy_only(enabled: bool) -> bool {
+    crate::dictation_queue::set_active_copy_only(enabled)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn is_portable() -> bool {
