@@ -29,6 +29,40 @@ const MIN_CHUNK_SAMPLES: usize = 5 * RATE;
 /// for the whole clip.
 const LOOKAHEAD_SAMPLES: usize = MIN_CHUNK_SAMPLES;
 
+/// Bounds and target duration for pause-based chunking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunkConfig {
+    pub target_seconds: f64,
+    pub max_chunk_samples: usize,
+    pub min_chunk_samples: usize,
+    pub lookahead_samples: usize,
+}
+
+impl Default for ChunkConfig {
+    fn default() -> Self {
+        Self {
+            target_seconds: TARGET_SECONDS,
+            max_chunk_samples: MAX_CHUNK_SAMPLES,
+            min_chunk_samples: MIN_CHUNK_SAMPLES,
+            lookahead_samples: LOOKAHEAD_SAMPLES,
+        }
+    }
+}
+
+impl ChunkConfig {
+    /// Preset for live Whisper chunking: every chunk fits inside one 30 s
+    /// Whisper window, prefers natural VAD pauses near 20 s (15-25 s), and
+    /// cuts promptly with 2 s lookahead.
+    pub fn whisper_live() -> Self {
+        Self {
+            target_seconds: 20.0,
+            max_chunk_samples: 28 * RATE,
+            min_chunk_samples: 5 * RATE,
+            lookahead_samples: 2 * RATE,
+        }
+    }
+}
+
 // Silero's `get_speech_timestamps` defaults, as `VadSession::run` applies them.
 const THRESHOLD: f32 = 0.5;
 const NEG_THRESHOLD: f32 = THRESHOLD - 0.15;
@@ -118,34 +152,41 @@ fn cut_candidates(segments: &[Range<usize>], samples: usize) -> Vec<CutCandidate
 }
 
 /// Greedy, left to right from `from`: each cut is the best-scoring pause
-/// 5-40 s after the previous one, preferring long pauses near 30 s and ones
-/// that leave at least 5 s after them. With no pause, it is a hard cut at 40 s,
-/// or halfway when that would leave under 5 s. Audio of 40 s or less is never
-/// cut. `candidates` must be in order.
-fn plan_cuts(candidates: &[CutCandidate], samples: usize, from: usize) -> Vec<usize> {
+/// between `min_chunk_samples` and `max_chunk_samples` after the previous one,
+/// preferring long pauses near `target_seconds` and ones that leave at least
+/// `min_chunk_samples` after them. With no pause, it is a hard cut at
+/// `max_chunk_samples`, or halfway when that would leave under
+/// `min_chunk_samples`. Audio of `max_chunk_samples` or less is never cut.
+/// `candidates` must be in order.
+fn plan_cuts(
+    candidates: &[CutCandidate],
+    samples: usize,
+    from: usize,
+    config: ChunkConfig,
+) -> Vec<usize> {
     let mut cuts = Vec::new();
     let mut start = from;
     // Each window starts after the last, so earlier candidates never return.
     let mut first = 0;
-    while samples - start > MAX_CHUNK_SAMPLES {
-        while first < candidates.len() && candidates[first].cut < start + MIN_CHUNK_SAMPLES {
+    while samples - start > config.max_chunk_samples {
+        while first < candidates.len() && candidates[first].cut < start + config.min_chunk_samples {
             first += 1;
         }
-        // A pause that leaves under 5 s is only used when no other pause will do.
+        // A pause that leaves under `min_chunk_samples` is only used when no other pause will do.
         let mut best: Option<(usize, f64)> = None;
         let mut fallback: Option<(usize, f64)> = None;
         for candidate in candidates[first..]
             .iter()
-            .take_while(|candidate| candidate.cut <= start + MAX_CHUNK_SAMPLES)
+            .take_while(|candidate| candidate.cut <= start + config.max_chunk_samples)
         {
             let position = (candidate.cut - start) as f64 / RATE as f64;
-            let off_target = if position > TARGET_SECONDS {
-                0.1 * (position - TARGET_SECONDS)
+            let off_target = if position > config.target_seconds {
+                0.1 * (position - config.target_seconds)
             } else {
-                0.05 * (TARGET_SECONDS - position)
+                0.05 * (config.target_seconds - position)
             };
             let score = candidate.gap_seconds.min(1.0) - off_target;
-            if samples - candidate.cut >= MIN_CHUNK_SAMPLES
+            if samples - candidate.cut >= config.min_chunk_samples
                 && best.is_none_or(|(_, best)| score > best)
             {
                 best = Some((candidate.cut, score));
@@ -154,10 +195,10 @@ fn plan_cuts(candidates: &[CutCandidate], samples: usize, from: usize) -> Vec<us
                 fallback = Some((candidate.cut, score));
             }
         }
-        let hard_cut = if samples - start < MAX_CHUNK_SAMPLES + MIN_CHUNK_SAMPLES {
+        let hard_cut = if samples - start < config.max_chunk_samples + config.min_chunk_samples {
             start + (samples - start) / 2
         } else {
-            start + MAX_CHUNK_SAMPLES
+            start + config.max_chunk_samples
         };
         start = best.or(fallback).map_or(hard_cut, |(cut, _)| cut);
         cuts.push(start);
@@ -178,6 +219,7 @@ pub type MakeScorer = Box<dyn Fn() -> Result<Box<dyn SpeechScorer>> + Send>;
 /// audio is still decoded, as it would be without chunking.
 pub struct Chunker {
     make_scorer: MakeScorer,
+    config: ChunkConfig,
     /// Made the first time audio has to be scored, so a clip short enough to
     /// be one chunk never loads a VAD.
     scorer: Option<Box<dyn SpeechScorer>>,
@@ -199,8 +241,13 @@ impl Chunker {
     /// `make_scorer` must make a fresh scorer: scores carry on from what it
     /// saw before.
     pub fn new(make_scorer: MakeScorer) -> Self {
+        Self::with_config(make_scorer, ChunkConfig::default())
+    }
+
+    pub fn with_config(make_scorer: MakeScorer, config: ChunkConfig) -> Self {
         Self {
             make_scorer,
+            config,
             scorer: None,
             frame_samples: 0,
             uncut: false,
@@ -227,7 +274,8 @@ impl Chunker {
         } else {
             self.pending.extend_from_slice(&pcm);
         }
-        if self.uncut || self.len - self.start <= MAX_CHUNK_SAMPLES + LOOKAHEAD_SAMPLES {
+        let commit_window = self.config.max_chunk_samples + self.config.lookahead_samples;
+        if self.uncut || self.len - self.start <= commit_window {
             return Vec::new();
         }
         // Plan over whole frames only; a partial one waits for the rest.
@@ -246,10 +294,15 @@ impl Chunker {
         }
         // One plan, committed while each cut's whole window plus the lookahead
         // is scored.
-        let cuts = plan_cuts(&cut_candidates(&segments, scored), scored, self.start);
+        let cuts = plan_cuts(
+            &cut_candidates(&segments, scored),
+            scored,
+            self.start,
+            self.config,
+        );
         let mut chunks = Vec::new();
         for cut in cuts {
-            if scored - self.start <= MAX_CHUNK_SAMPLES + LOOKAHEAD_SAMPLES {
+            if scored - self.start <= commit_window {
                 break;
             }
             chunks.push(self.take_until(cut));
@@ -261,12 +314,16 @@ impl Chunker {
     /// more is pushed after.
     pub fn finish(&mut self) -> Vec<Vec<f32>> {
         let mut chunks = Vec::new();
-        if !self.uncut && self.len - self.start > MAX_CHUNK_SAMPLES {
+        if !self.uncut && self.len - self.start > self.config.max_chunk_samples {
             match self.score(true) {
                 Ok(_) => {
                     let segments = speech_segments(&self.probs, self.frame_samples, self.len);
-                    let cuts =
-                        plan_cuts(&cut_candidates(&segments, self.len), self.len, self.start);
+                    let cuts = plan_cuts(
+                        &cut_candidates(&segments, self.len),
+                        self.len,
+                        self.start,
+                        self.config,
+                    );
                     for cut in cuts {
                         chunks.push(self.take_until(cut));
                     }
@@ -346,23 +403,61 @@ fn is_unspaced(c: char) -> bool {
     UNSPACED.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
+/// Separator between two adjacent chunks: a space unless either boundary
+/// character belongs to an unspaced script (or either side is empty).
+pub fn join_separator(prev: &str, next: &str) -> &'static str {
+    let last = prev.trim().chars().last();
+    let first = next.trim().chars().next();
+    match (last, first) {
+        (Some(last), Some(first)) if !is_unspaced(last) && !is_unspaced(first) => " ",
+        _ => "",
+    }
+}
+
 /// Chunk texts in order: a space between two chunks unless either side is
 /// unspaced script.
 pub fn join_transcripts<S: AsRef<str>>(texts: &[S]) -> String {
     let mut joined = String::new();
-    let mut last: Option<char> = None;
     for text in texts {
         let text = text.as_ref().trim();
-        let Some(first) = text.chars().next() else {
+        if text.is_empty() {
             continue;
-        };
-        if last.is_some_and(|last| !is_unspaced(last) && !is_unspaced(first)) {
-            joined.push(' ');
         }
+        joined.push_str(join_separator(&joined, text));
         joined.push_str(text);
-        last = text.chars().last();
     }
     joined
+}
+
+const PROMPT_CONTEXT_MAX_WORDS: usize = 25;
+const PROMPT_CONTEXT_MAX_CHARS: usize = 200;
+
+/// Trailing context from a previous chunk for cross-chunk prompting: up to the
+/// last 25 whitespace-delimited words, capped at 200 characters on a valid
+/// UTF-8 boundary. Returns `None` when `text` has no non-whitespace content.
+pub fn trailing_prompt_context(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let start_word = words.len().saturating_sub(PROMPT_CONTEXT_MAX_WORDS);
+    let mut context = words[start_word..].join(" ");
+    let char_count = context.chars().count();
+    if char_count > PROMPT_CONTEXT_MAX_CHARS {
+        let skip = char_count - PROMPT_CONTEXT_MAX_CHARS;
+        let byte_idx = context
+            .char_indices()
+            .nth(skip)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        context = context[byte_idx..].trim_start().to_string();
+    }
+    if context.is_empty() {
+        None
+    } else {
+        Some(context)
+    }
 }
 
 fn seconds(samples: usize) -> f64 {
@@ -397,13 +492,17 @@ mod tests {
     }
 
     /// Cut positions, in tenths of a second.
-    fn plan(seconds: f64, pauses: &[(f64, f64)]) -> Vec<f64> {
+    fn plan_with(seconds: f64, pauses: &[(f64, f64)], config: ChunkConfig) -> Vec<f64> {
         let samples = s(seconds);
         let segments = speech_segments(&probs_with_pauses(seconds, pauses), FRAME, samples);
-        plan_cuts(&cut_candidates(&segments, samples), samples, 0)
+        plan_cuts(&cut_candidates(&segments, samples), samples, 0, config)
             .into_iter()
             .map(|cut| (cut as f64 / RATE as f64 * 10.0).round() / 10.0)
             .collect()
+    }
+
+    fn plan(seconds: f64, pauses: &[(f64, f64)]) -> Vec<f64> {
+        plan_with(seconds, pauses, ChunkConfig::default())
     }
 
     fn lengths(chunks: &[Vec<f32>]) -> Vec<usize> {
@@ -612,5 +711,66 @@ mod tests {
         chunks.extend(chunker.finish());
         assert_eq!(cuts(&chunks), vec![29.5]);
         assert_eq!(chunks.concat(), pcm, "no audio lost");
+    }
+
+    #[test]
+    fn whisper_live_preset_cuts_at_pauses_near_20s_and_caps_at_28s() {
+        let cfg = ChunkConfig::whisper_live();
+        // Clips up to 28 s stay uncut.
+        assert!(plan_with(28.0, &[(18.0, 19.0)], cfg).is_empty());
+        // Prefers a natural pause in the 15-25 s range near 20 s; 25.5 s
+        // remain (<= 28 s), so no second cut is needed.
+        assert_eq!(
+            plan_with(45.0, &[(19.0, 20.0), (26.0, 26.2)], cfg),
+            vec![19.5]
+        );
+        // Longer clip with pauses near 20 s and 40 s cuts at both pauses.
+        assert_eq!(
+            plan_with(60.0, &[(19.0, 20.0), (39.0, 40.0)], cfg),
+            vec![19.5, 39.5]
+        );
+        // Without pauses, hard cuts stay at or below 28 s.
+        let hard = plan_with(70.0, &[], cfg);
+        assert_eq!(hard, vec![28.0, 56.0]);
+        let mut prev = 0.0;
+        for cut in hard {
+            assert!(cut - prev <= 28.0, "chunk exceeded 28 s: {}", cut - prev);
+            prev = cut;
+        }
+    }
+
+    #[test]
+    fn join_separator_handles_latin_and_cjk() {
+        assert_eq!(join_separator("Hello", "world"), " ");
+        assert_eq!(join_separator("Hello.", "World"), " ");
+        assert_eq!(join_separator("今天天气很好。", "我们去公园吧。"), "");
+        assert_eq!(join_separator("I said", "你好"), "");
+        assert_eq!(join_separator("你好", "world"), "");
+        assert_eq!(join_separator("안녕하세요.", "반갑습니다."), " ");
+        assert_eq!(join_separator("", "world"), "");
+        assert_eq!(join_separator("Hello", "   "), "");
+    }
+
+    #[test]
+    fn trailing_prompt_context_caps_words_and_chars_safely() {
+        assert_eq!(trailing_prompt_context(""), None);
+        assert_eq!(trailing_prompt_context("   \t\n "), None);
+        assert_eq!(
+            trailing_prompt_context("  Hello   world  ").as_deref(),
+            Some("Hello world")
+        );
+
+        // Word cap: 30 words -> last 25 words.
+        let words: Vec<String> = (1..=30).map(|i| format!("w{i}")).collect();
+        let ctx = trailing_prompt_context(&words.join(" ")).unwrap();
+        assert_eq!(ctx.split_whitespace().count(), 25);
+        assert!(ctx.starts_with("w6 "));
+        assert!(ctx.ends_with(" w30"));
+
+        // Char cap on multi-byte UTF-8 (CJK without spaces): <= 200 chars, valid UTF-8.
+        let cjk: String = "你好世界测试".repeat(60); // 360 chars
+        let ctx_cjk = trailing_prompt_context(&cjk).unwrap();
+        assert_eq!(ctx_cjk.chars().count(), 200);
+        assert!(cjk.ends_with(&ctx_cjk));
     }
 }

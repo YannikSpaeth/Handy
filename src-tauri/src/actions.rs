@@ -10,9 +10,11 @@ use crate::managers::history::{HistoryEntry, HistoryManager};
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::policy::{live_decode, LiveDecode, ModelTraits};
 use crate::managers::transcription::StreamWorkKind;
-use crate::managers::transcription::{Transcription, TranscriptionManager};
+use crate::managers::transcription::{LivePasteSession, Transcription, TranscriptionManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
-use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
+use crate::settings::{
+    get_settings, AppSettings, OverlayStyle, PasteMethod, APPLE_INTELLIGENCE_PROVIDER_ID,
+};
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
@@ -613,7 +615,7 @@ impl ShortcutAction for TranscribeAction {
         // and what was on the screen under the cursor.
         let start_window = dictation_queue::foreground_window();
         let screenshot = dictation_queue::capture_cursor_monitor();
-        RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+        let session_id = RECORDING_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
         let tray_started = Instant::now();
         set_tray_state(app, TrayIconState::Recording);
         let tray_elapsed = tray_started.elapsed();
@@ -648,8 +650,17 @@ impl ShortcutAction for TranscribeAction {
             streaming: model_supports_streaming,
             long_form: false,
         };
+        let live_paste = if !self.post_process
+            && !dictation_queue::has_pending_or_active()
+            && settings.paste_method != PasteMethod::None
+            && !crate::transcription_hook::is_configured(app)
+        {
+            Some(LivePasteSession::new(app.clone(), start_window, session_id))
+        } else {
+            None
+        };
         if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
-            tm.start_stream();
+            tm.start_stream_with_paste(live_paste);
         }
         let plan_elapsed = plan_started.elapsed();
 
@@ -677,13 +688,14 @@ impl ShortcutAction for TranscribeAction {
         let recording_start_time = Instant::now();
         match rm.try_start_recording(&binding_id, vad_policy) {
             Ok(readiness) => {
+                tm.set_recording_active(true);
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
                 );
                 let recordings_dir = dictation_queue::recordings_dir(app);
                 dictation_queue::begin_recording(
-                    RECORDING_SESSION.load(Ordering::SeqCst),
+                    session_id,
                     start_window,
                     screenshot,
                     recordings_dir.as_deref(),
@@ -744,6 +756,7 @@ impl ShortcutAction for TranscribeAction {
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
+            tm.set_recording_active(false);
             tm.cancel_stream();
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
@@ -814,7 +827,9 @@ impl ShortcutAction for TranscribeAction {
 
             let mut context = dictation_queue::take_context(session, Some(hm.recordings_dir()));
             let stop_recording_time = Instant::now();
-            let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) else {
+            let stopped_samples = rm.stop_recording(&binding_id, cancel_generation);
+            tm.set_recording_active(false);
+            let Some(samples) = stopped_samples else {
                 debug!("No samples retrieved from recording stop");
                 context.discard_screenshot();
                 // Tear down any streaming worker so its channel doesn't leak.
@@ -996,6 +1011,11 @@ fn owns_ui(session: u64) -> bool {
     RECORDING_SESSION.load(Ordering::SeqCst) == session
 }
 
+/// Whether `session` is still the current recording session.
+pub fn is_session_current(session: u64) -> bool {
+    owns_ui(session)
+}
+
 impl QueuedJob {
     /// A cancel ends a job only while no other recording overlaps it: Escape
     /// on a newer recording must not throw away the dictations queued before it.
@@ -1052,6 +1072,7 @@ impl QueuedJob {
         let Transcription {
             text: transcription,
             language,
+            live_paste,
         } = match transcription_result {
             Ok(transcription) => transcription,
             Err(err) => {
@@ -1143,7 +1164,42 @@ impl QueuedJob {
                 self.context.start_window,
                 current_window,
             );
-        if paste {
+        if let Some(lp) = live_paste.filter(|lp| lp.pasted_chunks > 0) {
+            if paste && !lp.focus_lost {
+                let tail_to_paste = if !lp.tail_text.is_empty() {
+                    let sep = crate::audio_toolkit::chunking::join_separator(
+                        &lp.last_pasted_text,
+                        &lp.tail_text,
+                    );
+                    format!("{sep}{}", lp.tail_text)
+                } else {
+                    String::new()
+                };
+                self.paste_tail(tail_to_paste, final_text, processed.post_process_failed);
+            } else {
+                debug!(
+                    "Not pasting tail (copy-only: {copy_only}, stacked: {was_stacked}, \
+                     focus-lost: {}, start: {:?}, now: {:?})",
+                    lp.focus_lost, self.context.start_window, current_window
+                );
+                let copy_error = if copy_only {
+                    crate::clipboard::copy_text(&self.app, &final_text).err()
+                } else {
+                    None
+                };
+                let saved = entry.is_some();
+                self.finish_unpasted(entry);
+                if let Some(e) = copy_error {
+                    warn!("Couldn't copy the transcript to the clipboard: {e}");
+                    if saved {
+                        self.raise(
+                            Notice::new(NoticeCode::PasteFailed, NoticeSource::Dictation)
+                                .with_detail(e),
+                        );
+                    }
+                }
+            }
+        } else if paste {
             self.paste(final_text, processed.post_process_failed);
         } else {
             debug!(
@@ -1227,7 +1283,25 @@ impl QueuedJob {
     /// recording still counts as overlapping it) until the paste is done.
     fn paste(&self, final_text: String, post_process_failed: bool) {
         let paste_time = Instant::now();
-        let (outcome, notice) = match utils::paste(final_text, self.app.clone()) {
+        let result = utils::paste(final_text, self.app.clone());
+        self.finish_paste_result(result, paste_time, post_process_failed);
+    }
+
+    /// Paste only the unpasted tail after live-pasted chunks, leaving the full
+    /// transcript on the clipboard if `CopyToClipboard` is configured.
+    fn paste_tail(&self, tail_text: String, full_text: String, post_process_failed: bool) {
+        let paste_time = Instant::now();
+        let result = crate::clipboard::paste_tail(tail_text, full_text, self.app.clone());
+        self.finish_paste_result(result, paste_time, post_process_failed);
+    }
+
+    fn finish_paste_result(
+        &self,
+        result: Result<utils::PasteOutcome, String>,
+        paste_time: Instant,
+        post_process_failed: bool,
+    ) {
+        let (outcome, notice) = match result {
             Ok(utils::PasteOutcome::Pasted) => {
                 debug!("Text pasted successfully in {:?}", paste_time.elapsed());
                 // Leave a newer session's notice alone.
