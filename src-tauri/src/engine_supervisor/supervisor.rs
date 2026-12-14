@@ -184,6 +184,7 @@ enum Command {
     Transcribe {
         pcm: Vec<f32>,
         run: RunOptions,
+        n_threads: i32,
         epoch: u64,
         reply: Reply<Result<Transcript, EngineError>>,
     },
@@ -232,6 +233,14 @@ struct Shared {
     /// The call the owner is waiting on, if any. A cancel takes it and kills
     /// its worker.
     in_flight: Mutex<Option<InFlight>>,
+    /// True while the microphone is actively recording; used to keep the
+    /// worker process at below-normal priority and cap CPU threads so audio
+    /// capture and desktop responsiveness stay smooth.
+    recording_active: AtomicBool,
+    /// Control handle of the currently live model worker, so recording
+    /// priority changes apply immediately without waiting behind an in-flight
+    /// inference command.
+    worker_control: Mutex<Option<Arc<Control>>>,
     /// Bumped by every [`EngineSupervisor::unload`] as it is called, so the
     /// model reads as unloaded at once, even while the unload waits its turn.
     unloads_requested: AtomicU64,
@@ -263,6 +272,9 @@ impl Shared {
     /// one.
     fn hello(&self, cpu_only: bool, list_devices: bool) -> Result<Worker, Failure> {
         let mut worker = Worker::spawn(cpu_only).map_err(Failure::Spawn)?;
+        if self.recording_active.load(Ordering::Acquire) {
+            worker.control.set_priority(true);
+        }
         match worker.call(&Request::Hello { list_devices }, None, HELLO_TIMEOUT)? {
             Response::Hello { devices } => {
                 if let Some(devices) = devices {
@@ -423,14 +435,48 @@ impl EngineSupervisor {
         pcm: Vec<f32>,
         run: RunOptions,
     ) -> Result<Transcript, EngineError> {
+        self.transcribe_since_with_threads(mark, pcm, run, 0)
+    }
+
+    /// [`transcribe_since`](Self::transcribe_since) with an explicit CPU thread
+    /// count (`0` = default / all threads).
+    pub fn transcribe_since_with_threads(
+        &self,
+        mark: CancelMark,
+        pcm: Vec<f32>,
+        run: RunOptions,
+        n_threads: i32,
+    ) -> Result<Transcript, EngineError> {
         let epoch = mark.0;
         self.ask(|reply| Command::Transcribe {
             pcm,
             run,
+            n_threads,
             epoch,
             reply,
         })
         .unwrap_or_else(|| Err(engine_stopped()))
+    }
+
+    /// Whether a cancel occurred since `mark` was taken.
+    pub fn is_cancelled(&self, mark: CancelMark) -> bool {
+        self.shared.cancelled_since(mark.0)
+    }
+
+    /// Whether microphone recording is currently active.
+    pub fn is_recording_active(&self) -> bool {
+        self.shared.recording_active.load(Ordering::Acquire)
+    }
+
+    /// Update recording state and adjust the live worker process priority
+    /// immediately (below-normal while recording, normal once stopped).
+    pub fn set_recording_priority(&self, recording: bool) {
+        self.shared
+            .recording_active
+            .store(recording, Ordering::Release);
+        if let Some(control) = lock(&self.shared.worker_control).clone() {
+            control.set_priority(recording);
+        }
     }
 
     /// Begin a live stream on the loaded model. `on_progress` runs on the
@@ -667,10 +713,11 @@ impl Owner {
                 Command::Transcribe {
                     pcm,
                     run,
+                    n_threads,
                     epoch,
                     reply,
                 } => {
-                    let _ = reply.send(self.transcribe(&pcm, &run, epoch));
+                    let _ = reply.send(self.transcribe(&pcm, &run, n_threads, epoch));
                 }
                 Command::StreamBegin {
                     active,
@@ -713,6 +760,7 @@ impl Owner {
     fn unload(&mut self) {
         // The worker's exit ends any stream; no need to reset it first.
         self.stream = None;
+        *lock(&self.shared.worker_control) = None;
         if let Some(worker) = self.worker.take() {
             let started = Instant::now();
             let pid = worker.control.pid;
@@ -781,6 +829,11 @@ impl Owner {
             started.elapsed().as_millis()
         );
         self.publish_loaded(&info);
+        *lock(&self.shared.worker_control) = Some(Arc::clone(&worker.control));
+        // Re-apply priority in case recording_active flipped between spawn and now.
+        worker
+            .control
+            .set_priority(self.shared.recording_active.load(Ordering::Acquire));
         self.worker = Some(worker);
         Ok(info)
     }
@@ -821,6 +874,7 @@ impl Owner {
     /// whether it was on a GPU.
     fn worker_lost(&mut self, during: &str, failure: &Failure) -> bool {
         // Dropping the handle reaps the process.
+        *lock(&self.shared.worker_control) = None;
         let info = self.worker.take().and_then(|worker| worker.info.clone());
         let pinned = self.spec.as_ref().is_some_and(LoadSpec::pinned);
         match info {
@@ -892,6 +946,7 @@ impl Owner {
         if killed || self.shared.cancelled_since(epoch) {
             if killed || result.as_ref().is_err_and(Failure::worker_lost) {
                 // The next use starts a fresh worker.
+                *lock(&self.shared.worker_control) = None;
                 self.worker = None;
             }
             return Err(Failure::Cancelled);
@@ -914,12 +969,14 @@ impl Owner {
         &mut self,
         pcm: &[f32],
         run: &RunOptions,
+        n_threads: i32,
         epoch: u64,
     ) -> Result<Transcript, EngineError> {
         // A stream left open would make the worker refuse the run.
         self.end_stream();
         let request = Request::Run {
             options: run.clone(),
+            n_threads,
         };
         let mut retried = false;
         loop {
@@ -1146,6 +1203,44 @@ impl Control {
     fn kill(&self) {
         let _ = lock(&self.child).kill();
     }
+
+    #[cfg(windows)]
+    fn set_priority(&self, recording: bool) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{
+            SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        };
+
+        let class = if recording {
+            BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let child = lock(&self.child);
+        let handle = HANDLE(child.as_raw_handle());
+        // SAFETY: `child` is held under the mutex so its process handle stays valid
+        // for the duration of the call.
+        if let Err(e) = unsafe { SetPriorityClass(handle, class) } {
+            debug!("Could not set worker (pid {}) priority class: {e}", self.pid);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn set_priority(&self, _recording: bool) {}
+}
+
+/// CPU thread cap while microphone recording is active so live chunk decoding
+/// leaves headroom for audio capture and desktop responsiveness.
+pub fn recording_cpu_threads() -> i32 {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    recording_cpu_threads_for(cpus)
+}
+
+fn recording_cpu_threads_for(cpus: usize) -> i32 {
+    ((cpus * 3) / 4).min(cpus.saturating_sub(2)).max(1) as i32
 }
 
 /// One worker process, owned by the supervisor's thread. Strict
@@ -2076,6 +2171,7 @@ mod tests {
         worker.call(&load, None, LOAD_TIMEOUT).unwrap();
         let run = Request::Run {
             options: RunOptions::default(),
+            n_threads: 0,
         };
         assert!(worker
             .control
@@ -2096,5 +2192,19 @@ mod tests {
         );
         assert!(status.success());
         set_fault(None, false);
+    }
+
+    #[test]
+    fn recording_cpu_threads_leaves_headroom_and_stays_at_least_one() {
+        assert_eq!(recording_cpu_threads_for(0), 1);
+        assert_eq!(recording_cpu_threads_for(1), 1);
+        assert_eq!(recording_cpu_threads_for(2), 1);
+        assert_eq!(recording_cpu_threads_for(3), 1);
+        assert_eq!(recording_cpu_threads_for(4), 2);
+        assert_eq!(recording_cpu_threads_for(6), 4);
+        assert_eq!(recording_cpu_threads_for(8), 6);
+        assert_eq!(recording_cpu_threads_for(12), 9);
+        assert_eq!(recording_cpu_threads_for(16), 12);
+        assert!(recording_cpu_threads() >= 1);
     }
 }

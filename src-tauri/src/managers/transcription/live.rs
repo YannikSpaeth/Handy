@@ -1,17 +1,17 @@
 //! A recording's live decode: a stream the model decodes as audio arrives,
 //! or long-form chunks decoded as the recording goes.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use log::{debug, error, info};
 use transcribe_cpp::StreamOptions;
 
-use super::chunked::{ChunkSetup, ChunkedDecode, PendingSetup};
+use super::chunked::{ChunkSetup, ChunkedDecode, LivePasteSession, PendingSetup};
 use super::policy::LiveDecode;
 use super::{
-    emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup,
-    StreamFinalizeReply, StreamPerf, TranscriptionManager,
+    emit_stream_text, join_chunks, lock_perf, LiveFinalize, LivePasteOutcome, PreviewScript,
+    RunOutcome, RunSetup, StreamFinalizeReply, StreamPerf, TranscriptionManager,
 };
 use crate::audio_toolkit::OutputLanguageEvidence;
 use crate::engine_supervisor::{EngineError, LoadedInfo, StreamHandle, StreamProgress};
@@ -41,6 +41,8 @@ impl<'a> LiveSession<'a> {
         mode: LiveDecode,
         info: &LoadedInfo,
         model_id: &str,
+        live_paste: Option<LivePasteSession>,
+        cancelled: Arc<AtomicBool>,
     ) -> Option<Self> {
         if mode == LiveDecode::None {
             return None;
@@ -69,8 +71,12 @@ impl<'a> LiveSession<'a> {
                         info: info.clone(),
                         settings,
                     })),
+                    info.clone(),
                     model_id,
                     backend,
+                    true,
+                    live_paste,
+                    Some(cancelled),
                 )))
             }
         };
@@ -84,19 +90,20 @@ impl<'a> LiveSession<'a> {
         }
     }
 
-    /// The live result; `None` to transcribe the recording in batch instead.
-    /// `recorded_samples` is the whole recording's length.
+    /// The live result, or [`LiveFinalize::Fallback`] to transcribe the
+    /// recording in batch instead. `recorded_samples` is the whole recording's
+    /// length.
     pub(super) fn finish(self, recorded_samples: usize) -> StreamFinalizeReply {
         match self.decoder {
-            LiveDecoder::Stream(stream, setup) => {
-                Ok(stream
-                    .finish()?
-                    .map(|(text, model_detected_language)| RunOutcome {
-                        setup: *setup,
-                        text,
-                        model_detected_language,
-                    }))
-            }
+            LiveDecoder::Stream(stream, setup) => Ok(match stream.finish()? {
+                Some((text, model_detected_language)) => LiveFinalize::Ready(RunOutcome {
+                    setup: *setup,
+                    text,
+                    model_detected_language,
+                    live_paste: None,
+                }),
+                None => LiveFinalize::Fallback { already_pasted: 0 },
+            }),
             LiveDecoder::Chunked(chunks) => finish_chunks(*chunks, recorded_samples),
         }
     }
@@ -105,7 +112,8 @@ impl<'a> LiveSession<'a> {
 fn finish_chunks(
     chunks: ChunkedDecode<'_>,
     recorded_samples: usize,
-) -> Result<Option<RunOutcome>, EngineError> {
+) -> Result<LiveFinalize, EngineError> {
+    let already_pasted = chunks.pasted_chunks();
     // A failure stops the decode short of the recording; report the failure.
     if chunks.samples() != recorded_samples && !chunks.failed() {
         debug!(
@@ -113,11 +121,11 @@ fn finish_chunks(
             chunks.samples(),
             recorded_samples
         );
-        return Ok(None);
+        return Ok(LiveFinalize::Fallback { already_pasted });
     }
     let while_recording = chunks.decoded();
     match chunks.finish() {
-        Ok((transcripts, setup)) => {
+        Ok((transcripts, setup, live_paste_summary)) => {
             if while_recording > 0 {
                 info!(
                     "{} of {} chunks were decoded while recording",
@@ -125,17 +133,33 @@ fn finish_chunks(
                     transcripts.len()
                 );
             }
+            let live_paste = live_paste_summary.map(|lp| {
+                let (tail_raw_text, tail_detected_language) = if lp.pasted_chunks > 0 {
+                    let start = lp.pasted_transcript_count.min(transcripts.len());
+                    join_chunks(transcripts[start..].to_vec())
+                } else {
+                    (String::new(), None)
+                };
+                LivePasteOutcome {
+                    pasted_chunks: lp.pasted_chunks,
+                    last_pasted_text: lp.last_pasted_text,
+                    tail_raw_text,
+                    tail_detected_language,
+                    focus_lost: lp.focus_lost,
+                }
+            });
             let (text, model_detected_language) = join_chunks(transcripts);
-            Ok(Some(RunOutcome {
+            Ok(LiveFinalize::Ready(RunOutcome {
                 setup,
                 text,
                 model_detected_language,
+                live_paste,
             }))
         }
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) => {
             info!("Live chunks failed ({}); transcribing in batch", e);
-            Ok(None)
+            Ok(LiveFinalize::Fallback { already_pasted })
         }
     }
 }

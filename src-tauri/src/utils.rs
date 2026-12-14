@@ -233,6 +233,7 @@ pub fn cancel_current_operation(app: &AppHandle) {
     // already in progress. Cancelling a new recording leaves the queued
     // dictations it overlapped alone.
     let tm = app.state::<Arc<TranscriptionManager>>();
+    tm.set_recording_active(false);
     tm.cancel_stream();
     if !(recording_was_active && crate::dictation_queue::has_pending_or_active()) {
         tm.cancel_transcription();

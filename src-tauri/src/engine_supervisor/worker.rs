@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use transcribe_cpp::{
-    Backend, BackendMask, DeviceType, ErrorKind, Feature, Model, ModelOptions, Session, Stream,
+    Backend, BackendMask, DeviceType, ErrorKind, Feature, Model, ModelOptions, Session,
+    SessionOptions, Stream,
 };
 
 /// Prefix on worker log lines so the parent can tell them apart from raw
@@ -79,7 +80,7 @@ pub fn run() -> i32 {
     );
 
     let mut output = protocol_out;
-    let mut session: Option<(Session, LoadedInfo)> = None;
+    let mut session: Option<(Model, Session, i32, LoadedInfo)> = None;
 
     while let Ok(Incoming { request, pcm }) = requests.recv() {
         let finished_run = matches!(request, Request::Run { .. });
@@ -105,28 +106,48 @@ pub fn run() -> i32 {
                 session = None;
                 match load(&path, backend, device) {
                     Ok(loaded) => {
-                        let info = loaded.1.clone();
+                        let info = loaded.3.clone();
                         session = Some(loaded);
                         Response::Loaded(info)
                     }
                     Err(e) => Response::Error(e),
                 }
             }
-            Request::Run { options } => match session.as_mut() {
-                Some((session, info)) => {
-                    if inject_fault("run", info.on_gpu) {
-                        injected_backend_error()
+            Request::Run { options, n_threads } => match session.take() {
+                Some((model, old_session, current_n_threads, info)) => {
+                    let reopened = if n_threads != current_n_threads {
+                        // Drop the old session before opening a new one so two
+                        // sessions are never held simultaneously.
+                        drop(old_session);
+                        model
+                            .session_with(&SessionOptions {
+                                n_threads,
+                                ..Default::default()
+                            })
+                            .map(|new_session| (new_session, n_threads))
                     } else {
-                        match session.run(&pcm, &options) {
-                            Ok(transcript) => Response::Transcript(transcript),
-                            Err(e) => run_error(e),
+                        Ok((old_session, current_n_threads))
+                    };
+                    match reopened {
+                        Ok((mut active_session, active_threads)) => {
+                            let response = if inject_fault("run", info.on_gpu) {
+                                injected_backend_error()
+                            } else {
+                                match active_session.run(&pcm, &options) {
+                                    Ok(transcript) => Response::Transcript(transcript),
+                                    Err(e) => run_error(e),
+                                }
+                            };
+                            session = Some((model, active_session, active_threads, info));
+                            response
                         }
+                        Err(e) => run_error(e),
                     }
                 }
                 None => not_loaded(),
             },
             Request::StreamBegin { run, stream } => match session.as_mut() {
-                Some((session, info)) => match session.stream(&run, &stream) {
+                Some((_model, session, _n_threads, info)) => match session.stream(&run, &stream) {
                     Ok(stream) => {
                         if write_message(&mut output, &Response::Ok, None).is_err() {
                             return 1;
@@ -281,7 +302,7 @@ fn load(
     path: &Path,
     backend: Backend,
     selector: DeviceSelector,
-) -> Result<(Session, LoadedInfo), String> {
+) -> Result<(Model, Session, i32, LoadedInfo), String> {
     let device = match selector {
         DeviceSelector::Auto => None,
         DeviceSelector::Key(key) => {
@@ -346,10 +367,11 @@ fn load(
             .capabilities()
             .map_err(|e| format!("Failed to read model capabilities: {e}"))?,
         supports_initial_prompt: model.supports(Feature::InitialPrompt),
+        supports_context_prompt: model.supports(Feature::ContextPrompt),
         supports_long_form: model.supports(Feature::LongForm),
         supports_vocabulary: model.supports(Feature::Vocabulary),
     };
-    Ok((session, info))
+    Ok((model, session, 0, info))
 }
 
 /// Debug-build fault injection for exercising crash/hang recovery:

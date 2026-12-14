@@ -902,9 +902,46 @@ fn sends_keys(paste_method: PasteMethod) -> bool {
     }
 }
 
+enum PasteMode {
+    Full,
+    Chunk,
+    Tail { full_text_for_clipboard: String },
+}
+
 /// Pastes `text` into the focused app. Call from a worker thread, never the main
 /// thread: it sleeps between steps (input injection hops via `with_enigo`).
 pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+    paste_with_mode(text, app_handle, PasteMode::Full)
+}
+
+/// Pastes an intermediate live-decoded chunk without trailing space,
+/// auto-submit, or leaving the chunk on the clipboard.
+pub fn paste_chunk(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+    paste_with_mode(text, app_handle, PasteMode::Chunk)
+}
+
+/// Pastes the final tail after live-pasted chunks, applying trailing space and
+/// auto-submit as configured and writing `full_text_for_clipboard` (not just
+/// the tail) if `CopyToClipboard` is enabled.
+pub fn paste_tail(
+    text: String,
+    full_text_for_clipboard: String,
+    app_handle: AppHandle,
+) -> Result<PasteOutcome, String> {
+    paste_with_mode(
+        text,
+        app_handle,
+        PasteMode::Tail {
+            full_text_for_clipboard,
+        },
+    )
+}
+
+fn paste_with_mode(
+    text: String,
+    app_handle: AppHandle,
+    mode: PasteMode,
+) -> Result<PasteOutcome, String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = get_settings(&app_handle);
 
@@ -913,7 +950,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String
     // paste still runs as usual; only what Handy reports changes.
     let blocked =
         sends_keys(settings.paste_method) && crate::utils::foreground_window_is_elevated();
-    let result = paste_as_configured(text, app_handle, settings);
+    let result = paste_as_configured(text, app_handle, settings, mode);
     if !blocked {
         return result.map(|()| PasteOutcome::Pasted);
     }
@@ -927,13 +964,32 @@ fn paste_as_configured(
     text: String,
     app_handle: AppHandle,
     settings: AppSettings,
+    mode: PasteMode,
 ) -> Result<(), String> {
     let paste_method = settings.paste_method;
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
 
-    // Append trailing space if setting is enabled
-    let text = if settings.append_trailing_space {
+    let (apply_trailing_space, auto_submit, clipboard_handling, tail_clipboard_text) = match mode {
+        PasteMode::Full => (
+            settings.append_trailing_space,
+            settings.auto_submit,
+            settings.clipboard_handling,
+            None,
+        ),
+        PasteMode::Chunk => (false, false, ClipboardHandling::DontModify, None),
+        PasteMode::Tail {
+            full_text_for_clipboard,
+        } => (
+            settings.append_trailing_space,
+            settings.auto_submit,
+            settings.clipboard_handling,
+            Some(full_text_for_clipboard),
+        ),
+    };
+
+    // Append trailing space if enabled for this mode
+    let text = if apply_trailing_space {
         format!("{} ", text)
     } else {
         text
@@ -944,71 +1000,79 @@ fn paste_as_configured(
         paste_method, paste_delay_ms, paste_delay_after_ms
     );
 
-    // Perform the paste operation
-    match paste_method {
-        PasteMethod::None => {
-            info!("PasteMethod::None selected - skipping paste action");
-        }
-        PasteMethod::Direct => {
-            paste_direct(
-                &text,
-                &app_handle,
-                #[cfg(target_os = "linux")]
-                settings.typing_tool,
-            )?;
-        }
-        PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
-            // Debug-gated receipt-sequenced paste (#502): restore the clipboard
-            // after the target actually reads the transcript, not on a timer.
-            // On success it fully handles the paste (including auto-submit and
-            // clipboard handling) asynchronously; on failure fall through to
-            // the legacy path untouched.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if settings.reliable_paste {
-                // Runs entirely on the main thread, as it requires.
-                let (text, app) = (text.clone(), app_handle.clone());
-                let (auto_submit, auto_submit_key, clipboard_handling) = (
-                    settings.auto_submit,
-                    settings.auto_submit_key,
-                    settings.clipboard_handling,
-                );
-                let reliable_result = with_enigo(&app_handle, move |enigo| {
-                    crate::paste_tx::try_reliable_paste(
-                        &text,
-                        &app,
-                        &paste_method,
-                        enigo,
-                        auto_submit,
-                        auto_submit_key,
-                        clipboard_handling,
-                    )
-                });
-                match reliable_result {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        log::warn!("Reliable paste unavailable ({e}); falling back to legacy paste")
+    // Perform the paste operation (skip keystroke injection when an empty tail
+    // has nothing to paste, while still running auto-submit and CopyToClipboard).
+    if !text.is_empty() {
+        match paste_method {
+            PasteMethod::None => {
+                info!("PasteMethod::None selected - skipping paste action");
+            }
+            PasteMethod::Direct => {
+                paste_direct(
+                    &text,
+                    &app_handle,
+                    #[cfg(target_os = "linux")]
+                    settings.typing_tool,
+                )?;
+            }
+            PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
+                // Debug-gated receipt-sequenced paste (#502): restore the clipboard
+                // after the target actually reads the transcript, not on a timer.
+                // On success it fully handles the paste (including auto-submit and
+                // clipboard handling) asynchronously; on failure fall through to
+                // the legacy path untouched.
+                //
+                // For Tail + CopyToClipboard we fall through to the synchronous
+                // clipboard path so we can leave `full_text_for_clipboard` (not
+                // just the tail) on the clipboard without racing an async restore.
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if settings.reliable_paste
+                    && !(tail_clipboard_text.is_some()
+                        && clipboard_handling == ClipboardHandling::CopyToClipboard)
+                {
+                    // Runs entirely on the main thread, as it requires.
+                    let (text, app) = (text.clone(), app_handle.clone());
+                    let auto_submit_key = settings.auto_submit_key;
+                    let reliable_result = with_enigo(&app_handle, move |enigo| {
+                        crate::paste_tx::try_reliable_paste(
+                            &text,
+                            &app,
+                            &paste_method,
+                            enigo,
+                            auto_submit,
+                            auto_submit_key,
+                            clipboard_handling,
+                        )
+                    });
+                    match reliable_result {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            log::warn!(
+                                "Reliable paste unavailable ({e}); falling back to legacy paste"
+                            )
+                        }
                     }
                 }
+                paste_via_clipboard(
+                    &text,
+                    &app_handle,
+                    &paste_method,
+                    paste_delay_ms,
+                    paste_delay_after_ms,
+                )?
             }
-            paste_via_clipboard(
-                &text,
-                &app_handle,
-                &paste_method,
-                paste_delay_ms,
-                paste_delay_after_ms,
-            )?
-        }
-        PasteMethod::ExternalScript => {
-            let script_path = settings
-                .external_script_path
-                .as_ref()
-                .filter(|p| !p.is_empty())
-                .ok_or("External script path is not configured")?;
-            paste_via_external_script(&text, script_path)?;
+            PasteMethod::ExternalScript => {
+                let script_path = settings
+                    .external_script_path
+                    .as_ref()
+                    .filter(|p| !p.is_empty())
+                    .ok_or("External script path is not configured")?;
+                paste_via_external_script(&text, script_path)?;
+            }
         }
     }
 
-    if should_send_auto_submit(settings.auto_submit, paste_method) {
+    if should_send_auto_submit(auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
         let auto_submit_key = settings.auto_submit_key;
         if let Err(error) = with_enigo(&app_handle, move |enigo| {
@@ -1019,8 +1083,9 @@ fn paste_as_configured(
     }
 
     // After pasting, optionally copy to clipboard based on settings
-    if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
-        write_text_to_clipboard(&app_handle, &text)?;
+    if clipboard_handling == ClipboardHandling::CopyToClipboard {
+        let clipboard_text = tail_clipboard_text.as_deref().unwrap_or(&text);
+        write_text_to_clipboard(&app_handle, clipboard_text)?;
     }
 
     Ok(())

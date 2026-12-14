@@ -41,6 +41,7 @@ mod job;
 mod live;
 pub mod policy;
 
+pub use chunked::LivePasteSession;
 pub use job::ChunkControl;
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -118,7 +119,12 @@ enum StreamCmd {
     Cancel,
 }
 
-type StreamFinalizeReply = Result<Option<RunOutcome>, EngineError>;
+enum LiveFinalize {
+    Ready(RunOutcome),
+    Fallback { already_pasted: usize },
+}
+
+type StreamFinalizeReply = Result<LiveFinalize, EngineError>;
 
 /// Routes real-time audio frames to the active streaming worker. Shared between
 /// the [`TranscriptionManager`] (opens/closes the route) and the audio recorder's
@@ -815,6 +821,12 @@ impl TranscriptionManager {
         Arc::clone(&self.router)
     }
 
+    /// Update recording state so the transcription worker adjusts its process
+    /// priority and CPU thread cap while the microphone is active.
+    pub fn set_recording_active(&self, active: bool) {
+        self.engine.set_recording_priority(active);
+    }
+
     /// Begin a recording's live decode on the held engine's session. Audio
     /// frames pushed via [`StreamRouter::feed`] (captured directly by the
     /// audio recorder) are streamed, with preview text emitted to the overlay
@@ -826,7 +838,14 @@ impl TranscriptionManager {
     /// worker idles until finalize/cancel and reports `None` so the caller
     /// falls back to batch transcription. Frames sent before the decode begins
     /// queue on the channel and are not lost.
+    #[allow(dead_code)]
     pub fn start_stream(&self) {
+        self.start_stream_with_paste(None);
+    }
+
+    /// Like [`start_stream`](Self::start_stream), optionally enabling live
+    /// incremental pasting of decoded chunks while recording.
+    pub fn start_stream_with_paste(&self, live_paste: Option<LivePasteSession>) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
             return;
@@ -844,7 +863,7 @@ impl TranscriptionManager {
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id, live_paste));
     }
 
     fn run_stream_worker(
@@ -852,6 +871,7 @@ impl TranscriptionManager {
         rx: mpsc::Receiver<StreamCmd>,
         cancelled: Arc<AtomicBool>,
         worker_id: u64,
+        live_paste: Option<LivePasteSession>,
     ) {
         let _worker = StreamWorkerGuard {
             worker_id,
@@ -897,7 +917,14 @@ impl TranscriptionManager {
             ModelTraits::of(&info),
             get_settings(&self.app_handle).long_form_chunking,
         );
-        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+        let Some(mut session) = LiveSession::begin(
+            self,
+            mode,
+            &info,
+            &model_id,
+            live_paste,
+            Arc::clone(&cancelled),
+        ) else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
             drain_until_finalize(rx);
@@ -937,9 +964,9 @@ impl TranscriptionManager {
     /// cancelled. There is no timeout here: waiting behind a model load is a
     /// queue position, not a failure (#1841), and the engine bounds the
     /// finalize itself by the audio it still has to decode.
-    fn finalize_live(&self, recorded_samples: usize) -> Result<Option<RunOutcome>> {
+    fn finalize_live(&self, recorded_samples: usize) -> Result<LiveFinalize> {
         let Some(route) = self.router.take() else {
-            return Ok(None);
+            return Ok(LiveFinalize::Fallback { already_pasted: 0 });
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         let finalize = StreamCmd::Finalize {
@@ -947,12 +974,12 @@ impl TranscriptionManager {
             samples: recorded_samples,
         };
         if route.tx.send(finalize).is_err() {
-            return Ok(None);
+            return Ok(LiveFinalize::Fallback { already_pasted: 0 });
         }
         match reply_rx.recv() {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(e)) => Err(e.into()),
-            Err(_) => Ok(None),
+            Err(_) => Ok(LiveFinalize::Fallback { already_pasted: 0 }),
         }
     }
 
@@ -986,7 +1013,13 @@ impl TranscriptionManager {
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
     /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        Ok(self.complete(Instant::now(), audio, None)?.text)
+        Ok(self
+            .complete(
+                Instant::now(),
+                audio,
+                LiveFinalize::Fallback { already_pasted: 0 },
+            )?
+            .text)
     }
 
     /// Transcribe a finished recording: what its live decode produced, or a
@@ -1000,7 +1033,11 @@ impl TranscriptionManager {
     /// Transcribe a queued recording in batch. Never touches the live stream,
     /// which may belong to a newer recording by the time the job runs.
     pub fn transcribe_queued_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
-        self.complete(Instant::now(), samples, None)
+        self.complete(
+            Instant::now(),
+            samples,
+            LiveFinalize::Fallback { already_pasted: 0 },
+        )
     }
 
     /// Whether a live decode is attached to the current recording.
@@ -1014,7 +1051,7 @@ impl TranscriptionManager {
         &self,
         started: Instant,
         audio: Vec<f32>,
-        live: Option<RunOutcome>,
+        live: LiveFinalize,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1031,18 +1068,53 @@ impl TranscriptionManager {
             return Ok(Transcription {
                 text: String::new(),
                 language: None,
+                live_paste: None,
             });
         }
 
         let outcome = match live {
-            Some(outcome) => outcome,
-            None => self.decode_batch(audio)?,
+            LiveFinalize::Ready(outcome) => outcome,
+            LiveFinalize::Fallback { already_pasted } => {
+                let mut outcome = self.decode_batch(audio)?;
+                if already_pasted > 0 {
+                    // Earlier chunks were already pasted live; suppress a
+                    // duplicate full-transcript paste while still saving the
+                    // complete batch transcript to history.
+                    outcome.live_paste = Some(LivePasteOutcome {
+                        pasted_chunks: already_pasted,
+                        last_pasted_text: String::new(),
+                        tail_raw_text: String::new(),
+                        tail_detected_language: None,
+                        focus_lost: true,
+                    });
+                }
+                outcome
+            }
         };
         let settings = get_settings(&self.app_handle);
         let language = outcome
             .setup
             .spoken_language(outcome.model_detected_language.as_deref());
-        let final_result = finish_text(outcome, &settings);
+        let RunOutcome {
+            setup,
+            text,
+            model_detected_language,
+            live_paste,
+        } = outcome;
+        let final_result = clean_chunk_text(&setup, text, model_detected_language, &settings);
+        let live_paste = live_paste.map(|lp| {
+            let tail_text = if lp.pasted_chunks > 0 && !lp.tail_raw_text.is_empty() {
+                clean_chunk_text(&setup, lp.tail_raw_text, lp.tail_detected_language, &settings)
+            } else {
+                String::new()
+            };
+            LivePasteResult {
+                pasted_chunks: lp.pasted_chunks,
+                last_pasted_text: lp.last_pasted_text,
+                tail_text,
+                focus_lost: lp.focus_lost,
+            }
+        });
 
         let translation_note = if settings.translate_to_english {
             " (translated)"
@@ -1074,6 +1146,7 @@ impl TranscriptionManager {
         Ok(Transcription {
             text: final_result,
             language: Some(language),
+            live_paste,
         })
     }
 
@@ -1225,6 +1298,7 @@ impl TranscriptionManager {
                     self,
                     mark,
                     ChunkSetup::Ready(Box::new(setup)),
+                    info,
                     audio,
                     &active_model,
                     settings.vad_backend,
@@ -1242,6 +1316,7 @@ impl TranscriptionManager {
             setup,
             text,
             model_detected_language,
+            live_paste: None,
         })
     }
 
@@ -1255,9 +1330,22 @@ impl TranscriptionManager {
         run_options: &RunOptions,
         active_model: &str,
     ) -> Result<Transcript, EngineError> {
+        self.run_batch_with_threads(mark, pcm, run_options, active_model, 0)
+    }
+
+    /// Like [`run_batch`](Self::run_batch), with an explicit CPU thread count
+    /// (`0` = default / all threads).
+    fn run_batch_with_threads(
+        &self,
+        mark: CancelMark,
+        pcm: Vec<f32>,
+        run_options: &RunOptions,
+        active_model: &str,
+        n_threads: i32,
+    ) -> Result<Transcript, EngineError> {
         self.touch_activity();
         self.engine
-            .transcribe_since(mark, pcm, run_options.clone())
+            .transcribe_since_with_threads(mark, pcm, run_options.clone(), n_threads)
             .inspect_err(|e| {
                 if !matches!(e, EngineError::Cancelled) {
                     self.forget_model_if_engine_dropped(active_model, &e.to_string());
@@ -1281,12 +1369,32 @@ struct BatchContext {
     setup: RunSetup,
 }
 
+/// What was already pasted incrementally while recording, plus the cleaned
+/// unpasted tail.
+#[derive(Debug, Clone)]
+pub struct LivePasteResult {
+    pub pasted_chunks: usize,
+    pub last_pasted_text: String,
+    pub tail_text: String,
+    pub focus_lost: bool,
+}
+
 /// A finished transcription.
 pub struct Transcription {
     pub text: String,
     /// The language it ran in and how that was chosen; `None` when there was
     /// no audio to run.
     pub language: Option<LanguageDecision>,
+    /// Live incremental pasting summary, when live chunked pasting ran.
+    pub live_paste: Option<LivePasteResult>,
+}
+
+pub(super) struct LivePasteOutcome {
+    pub pasted_chunks: usize,
+    pub last_pasted_text: String,
+    pub tail_raw_text: String,
+    pub tail_detected_language: Option<String>,
+    pub focus_lost: bool,
 }
 
 /// What one transcription decoded (live or in batch), with how its runs were
@@ -1296,16 +1404,17 @@ struct RunOutcome {
     text: String,
     /// The language the model itself detected, if it reported one.
     model_detected_language: Option<String>,
+    live_paste: Option<LivePasteOutcome>,
 }
 
-/// One transcription's final text: its output language resolved, then
-/// post-processed.
-fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
-    let RunOutcome {
-        setup,
-        text,
-        model_detected_language,
-    } = outcome;
+/// Clean one transcription or chunk with the same post-processing pipeline
+/// (Chinese script, custom words, filler removal, normalization).
+fn clean_chunk_text(
+    setup: &RunSetup,
+    text: String,
+    model_detected_language: Option<String>,
+    settings: &AppSettings,
+) -> String {
     let output_language = setup.output_language(settings, model_detected_language);
     debug!("Output language evidence: {:?}", output_language);
     // Skip fuzzy correction if the model already got the custom words.
@@ -1871,7 +1980,7 @@ fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
         match cmd {
             StreamCmd::Feed(_) => {}
             StreamCmd::Finalize { reply, .. } => {
-                let _ = reply.send(Ok(None));
+                let _ = reply.send(Ok(LiveFinalize::Fallback { already_pasted: 0 }));
                 break;
             }
             StreamCmd::Cancel => break,

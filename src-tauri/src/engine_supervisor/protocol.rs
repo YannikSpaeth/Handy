@@ -37,6 +37,9 @@ pub enum Request {
     /// Followed by the PCM to transcribe.
     Run {
         options: RunOptions,
+        /// CPU thread count for this run (`0` = default / all threads).
+        #[serde(default)]
+        n_threads: i32,
     },
     StreamBegin {
         run: RunOptions,
@@ -161,6 +164,8 @@ pub struct LoadedInfo {
     pub on_gpu: bool,
     pub capabilities: Capabilities,
     pub supports_initial_prompt: bool,
+    #[serde(default)]
+    pub supports_context_prompt: bool,
     /// Whether the model handles audio longer than its native window in one
     /// run (whisper today); other models' long audio is chunked by Handy.
     pub supports_long_form: bool,
@@ -267,6 +272,7 @@ mod tests {
             &mut buf,
             &Request::Run {
                 options: RunOptions::default(),
+                n_threads: 0,
             },
             Some(&pcm),
         )
@@ -289,6 +295,7 @@ mod tests {
             &mut buf,
             &Request::Run {
                 options: RunOptions::default(),
+                n_threads: 0,
             },
             Some(&[0.5f32; 8]),
         )

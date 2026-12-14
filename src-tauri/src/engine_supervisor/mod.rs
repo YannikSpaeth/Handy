@@ -29,8 +29,8 @@ mod worker;
 
 pub use protocol::{DeviceInfo, DeviceSelector, LoadedInfo};
 pub use supervisor::{
-    CancelMark, EngineError, EngineSupervisor, Finalized, LoadSpec, StreamHandle, StreamProgress,
-    Unloading,
+    recording_cpu_threads, CancelMark, EngineError, EngineSupervisor, Finalized, LoadSpec,
+    StreamHandle, StreamProgress, Unloading,
 };
 
 /// Hidden first argument that turns the executable into a worker.

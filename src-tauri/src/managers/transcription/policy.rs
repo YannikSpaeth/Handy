@@ -47,11 +47,12 @@ pub enum BatchDecode {
 }
 
 /// Streaming wins: a streaming model handles long audio itself. Otherwise
-/// long audio is chunked unless the model keeps its accuracy on it.
+/// long audio is chunked live whenever `long_form_chunking` is enabled (Whisper
+/// included, using its 20 s / 28 s live preset).
 pub fn live_decode(model: ModelTraits, long_form_chunking: bool) -> LiveDecode {
     if model.streaming {
         LiveDecode::Stream
-    } else if long_form_chunking && !model.long_form {
+    } else if long_form_chunking {
         LiveDecode::Chunked
     } else {
         LiveDecode::None
@@ -65,5 +66,42 @@ pub fn batch_decode(model: ModelTraits, long_form_chunking: bool) -> BatchDecode
         BatchDecode::Chunked
     } else {
         BatchDecode::Whole
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_uses_chunked_live_decode_and_whole_batch_decode() {
+        let whisper = ModelTraits {
+            streaming: false,
+            long_form: true,
+        };
+        assert_eq!(live_decode(whisper, true), LiveDecode::Chunked);
+        assert_eq!(live_decode(whisper, false), LiveDecode::None);
+        assert_eq!(batch_decode(whisper, true), BatchDecode::Whole);
+        assert_eq!(batch_decode(whisper, false), BatchDecode::Whole);
+    }
+
+    #[test]
+    fn streaming_and_short_form_models_keep_existing_policy() {
+        let streaming = ModelTraits {
+            streaming: true,
+            long_form: false,
+        };
+        assert_eq!(live_decode(streaming, true), LiveDecode::Stream);
+        assert_eq!(live_decode(streaming, false), LiveDecode::Stream);
+        assert_eq!(batch_decode(streaming, true), BatchDecode::Whole);
+
+        let short_form = ModelTraits {
+            streaming: false,
+            long_form: false,
+        };
+        assert_eq!(live_decode(short_form, true), LiveDecode::Chunked);
+        assert_eq!(live_decode(short_form, false), LiveDecode::None);
+        assert_eq!(batch_decode(short_form, true), BatchDecode::Chunked);
+        assert_eq!(batch_decode(short_form, false), BatchDecode::Whole);
     }
 }
