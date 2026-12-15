@@ -24,6 +24,15 @@ pub fn set_active_transcription_copy_only(enabled: bool) -> bool {
     crate::dictation_queue::set_active_copy_only(enabled)
 }
 
+/// Toggle live incremental pasting of decoded chunks during the active
+/// recording. Returns the new state.
+#[tauri::command]
+#[specta::specta]
+pub fn set_live_paste_enabled(app: AppHandle, enabled: bool) -> bool {
+    app.state::<std::sync::Arc<crate::managers::transcription::TranscriptionManager>>()
+        .set_live_paste_enabled(enabled)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn is_portable() -> bool {

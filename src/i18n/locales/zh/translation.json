@@ -985,7 +985,15 @@
     "transcribing": "正在转录...",
     "processing": "处理中...",
     "loadingModel": "正在加载模型...",
-    "copyOnly": "Copy only, don't paste"
+    "copyOnly": "Copy only, don't paste",
+    "livePasteOn": "Live paste: ON",
+    "livePasteOff": "Live paste: OFF",
+    "chunkListening": "Chunk 1…",
+    "chunkActive": "Chunk {{active}}/{{total}}",
+    "chunksDone": "{{done}}/{{total}} chunks",
+    "chunksLeft": "(+{{count}} left)",
+    "chunkFinalizing": "Finalizing…",
+    "chunkEta": "~{{eta}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 可能正在阻止 1 个快捷键",

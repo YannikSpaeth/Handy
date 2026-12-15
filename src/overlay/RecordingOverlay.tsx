@@ -24,6 +24,13 @@ type OverlayState =
   | "notice"
   | "live_notice";
 
+interface ChunkProgress {
+  total: number;
+  done: number;
+  active: number | null;
+  activeEtaMs: number | null;
+}
+
 const isNoticeState = (state: OverlayState) =>
   state === "notice" || state === "live_notice";
 
@@ -51,6 +58,14 @@ const fmtCountdown = (ms: number) => {
   const total = Math.ceil(Math.max(0, ms) / 1000);
   const minutes = String(Math.floor(total / 60)).padStart(2, "0");
   return `${minutes}:${String(total % 60).padStart(2, "0")}`;
+};
+
+// Compact countdown for the chunk chip (e.g. "12s" or "1m05s").
+const fmtShortCountdown = (ms: number) => {
+  const total = Math.ceil(Math.max(0, ms) / 1000);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  return `${minutes}m${String(total % 60).padStart(2, "0")}s`;
 };
 
 const RecordingOverlay: React.FC = () => {
@@ -104,6 +119,13 @@ const RecordingOverlay: React.FC = () => {
   // countdown.
   const [etaDeadline, setEtaDeadline] = useState<number | null>(null);
   const [etaRemaining, setEtaRemaining] = useState(0);
+  // Live chunking progress + per-chunk ETA shown in the separate chunk chip.
+  const [chunkProgress, setChunkProgress] = useState<ChunkProgress | null>(
+    null,
+  );
+  const [chunkEtaDeadline, setChunkEtaDeadline] = useState<number | null>(null);
+  const [chunkEtaRemaining, setChunkEtaRemaining] = useState(0);
+  const [livePasteEnabled, setLivePasteEnabled] = useState(true);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -141,6 +163,14 @@ const RecordingOverlay: React.FC = () => {
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
+          setChunkProgress(null);
+          setChunkEtaDeadline(null);
+          setChunkEtaRemaining(0);
+          setLivePasteEnabled(true);
+        } else if (isNoticeState(overlayState)) {
+          setChunkProgress(null);
+          setChunkEtaDeadline(null);
+          setChunkEtaRemaining(0);
         }
 
         await syncLanguageFromSettings();
@@ -172,6 +202,10 @@ const RecordingOverlay: React.FC = () => {
         setCaptureReady(false);
         setEtaDeadline(null);
         setCopyOnly(false);
+        setChunkProgress(null);
+        setChunkEtaDeadline(null);
+        setChunkEtaRemaining(0);
+        setLivePasteEnabled(true);
         overlayRunRef.current += 1;
         // A notice keeps rendering while it fades. Dropping the transcript here
         // stops a later notice from showing an old session's text.
@@ -239,6 +273,21 @@ const RecordingOverlay: React.FC = () => {
         },
       );
 
+      const unlistenChunkProgress = await listen<ChunkProgress>(
+        "chunk-progress",
+        (event) => {
+          const payload = event.payload;
+          setChunkProgress(payload);
+          if (payload.active !== null && payload.activeEtaMs !== null) {
+            setChunkEtaDeadline(performance.now() + payload.activeEtaMs);
+            setChunkEtaRemaining(payload.activeEtaMs);
+          } else {
+            setChunkEtaDeadline(null);
+            setChunkEtaRemaining(0);
+          }
+        },
+      );
+
       return () => {
         unlistenNotice();
         unlistenShow();
@@ -248,6 +297,7 @@ const RecordingOverlay: React.FC = () => {
         unlistenStream();
         unlistenPhase();
         unlistenModel();
+        unlistenChunkProgress();
         clearTimeout(modelLoadTimerRef.current);
         clearTimeout(fadeTimerRef.current);
       };
@@ -314,6 +364,27 @@ const RecordingOverlay: React.FC = () => {
     }, ETA_TICK_MS);
     return () => clearInterval(id);
   }, [etaDeadline, state, isVisible]);
+
+  // Per-chunk ETA countdown for the separate chunk progress chip.
+  useEffect(() => {
+    if (
+      chunkEtaDeadline === null ||
+      (state !== "recording" && state !== "transcribing") ||
+      !isVisible
+    ) {
+      return;
+    }
+    const update = () => {
+      const remaining = Math.max(0, chunkEtaDeadline - performance.now());
+      setChunkEtaRemaining(remaining);
+      return remaining;
+    };
+    if (update() === 0) return;
+    const id = setInterval(() => {
+      if (update() === 0) clearInterval(id);
+    }, ETA_TICK_MS);
+    return () => clearInterval(id);
+  }, [chunkEtaDeadline, state, isVisible]);
 
   // Stick to the bottom as text streams in — but only while pinned, so a user who
   // has scrolled up to read history isn't yanked back down by the next chunk.
@@ -390,6 +461,7 @@ const RecordingOverlay: React.FC = () => {
   const cancelBtn = (
     <button
       className="sx"
+      data-tip={t("tray.cancel")}
       aria-label={t("tray.cancel")}
       onClick={() => commands.cancelOperation()}
     >
@@ -401,6 +473,56 @@ const RecordingOverlay: React.FC = () => {
           strokeLinecap="round"
         />
       </svg>
+    </button>
+  );
+
+  const toggleLivePaste = async () => {
+    const next = !livePasteEnabled;
+    const run = overlayRunRef.current;
+    try {
+      const applied = await commands.setLivePasteEnabled(next);
+      if (run === overlayRunRef.current) setLivePasteEnabled(applied);
+    } catch {
+      // Keep the previous state if the backend can't be reached.
+    }
+  };
+
+  const livePasteLabel = livePasteEnabled
+    ? t("overlay.livePasteOn")
+    : t("overlay.livePasteOff");
+
+  const livePasteBtn = (
+    <button
+      className={`sx slive ${livePasteEnabled ? "active" : ""}`}
+      data-tip={livePasteLabel}
+      aria-label={livePasteLabel}
+      aria-pressed={livePasteEnabled}
+      onClick={toggleLivePaste}
+    >
+      {livePasteEnabled ? (
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M9.2 1.8 L3.8 8.8 H7.8 L6.8 14.2 L12.2 7.2 H8.2 Z"
+            fill="currentColor"
+          />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M9.2 1.8 L3.8 8.8 H7.8 L6.8 14.2 L12.2 7.2 H8.2 Z"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M2.5 2.5 L13.5 13.5"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+      )}
     </button>
   );
 
@@ -419,7 +541,7 @@ const RecordingOverlay: React.FC = () => {
   const copyOnlyBtn = (
     <button
       className={`sx scopy ${copyOnly ? "active" : ""}`}
-      title={t("overlay.copyOnly")}
+      data-tip={t("overlay.copyOnly")}
       aria-label={t("overlay.copyOnly")}
       aria-pressed={copyOnly}
       onClick={toggleCopyOnly}
@@ -446,12 +568,13 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
-  // dot or timer (left) | waveform (center) | timer + cancel (right) - same
+  // dot or timer (left) | waveform (center) | timer + live-paste + cancel (right) - same
   // structure for pill & panel, so the Live morph is a pure width change.
   const listeningRow = (
     showTimer: boolean,
     showCancel: boolean,
     showLeftTimer = false,
+    showLivePaste = false,
   ) => (
     <div className="sbase">
       <div className="sbase-l">
@@ -466,6 +589,7 @@ const RecordingOverlay: React.FC = () => {
       {waveform}
       <div className="sbase-r">
         {showTimer && <span className="stimer">{fmtTime(elapsed)}</span>}
+        {showLivePaste && livePasteBtn}
         {showCancel && cancelBtn}
       </div>
     </div>
@@ -598,10 +722,107 @@ const RecordingOverlay: React.FC = () => {
   const working = state === "transcribing" || state === "processing";
   const workLabel =
     state === "processing" ? t("overlay.processing") : transcribingLabel;
+  const showChunkChip =
+    chunkProgress !== null &&
+    !shownNotice &&
+    (state === "recording" || state === "transcribing");
   const eta =
-    state === "transcribing" && etaDeadline !== null
+    state === "transcribing" && !showChunkChip && etaDeadline !== null
       ? fmtCountdown(etaRemaining)
       : undefined;
+
+  const renderChunkChip = () => {
+    if (!showChunkChip || !chunkProgress) return null;
+    if (state === "recording") {
+      if (chunkProgress.total === 0) {
+        return (
+          <div className="chunk-chip idle">
+            <span>{t("overlay.chunkListening")}</span>
+          </div>
+        );
+      }
+      if (chunkProgress.active !== null) {
+        return (
+          <div className="chunk-chip">
+            <span className="chunk-spinner" />
+            <span>
+              {t("overlay.chunkActive", {
+                active: chunkProgress.active,
+                total: chunkProgress.total,
+              })}
+            </span>
+            {chunkEtaDeadline !== null && (
+              <span className="chunk-eta">
+                {t("overlay.chunkEta", {
+                  eta: fmtShortCountdown(chunkEtaRemaining),
+                })}
+              </span>
+            )}
+          </div>
+        );
+      }
+      if (chunkProgress.done > 0) {
+        return (
+          <div className="chunk-chip done">
+            <svg
+              className="chunk-check"
+              viewBox="0 0 16 16"
+              aria-hidden="true"
+            >
+              <path
+                d="M3.5 8.5 L6.5 11.5 L12.5 4.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>
+              {t("overlay.chunksDone", {
+                done: chunkProgress.done,
+                total: chunkProgress.total,
+              })}
+            </span>
+          </div>
+        );
+      }
+      return null;
+    }
+
+    // state === "transcribing"
+    if (chunkProgress.active !== null) {
+      const left = chunkProgress.total - chunkProgress.active;
+      return (
+        <div className="chunk-chip">
+          <span>
+            {t("overlay.chunkActive", {
+              active: chunkProgress.active,
+              total: chunkProgress.total,
+            })}
+          </span>
+          {chunkEtaDeadline !== null && (
+            <span className="chunk-eta">
+              {t("overlay.chunkEta", {
+                eta: fmtShortCountdown(chunkEtaRemaining),
+              })}
+            </span>
+          )}
+          {left > 0 && (
+            <span className="chunk-left">
+              {t("overlay.chunksLeft", { count: left })}
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="chunk-chip idle">
+        <span>{t("overlay.chunkFinalizing")}</span>
+      </div>
+    );
+  };
 
   return (
     <div
@@ -609,16 +830,19 @@ const RecordingOverlay: React.FC = () => {
       className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
     >
       {noticeProbe}
-      <div
-        className={`scard compact ${working && isVisible ? "cworking" : ""} ${noticeClass}`}
-        style={shownNotice ? { width: noticeWidth } : undefined}
-        onClick={dismissNotice}
-      >
-        {shownNotice
-          ? noticeRow
-          : working
-            ? workingRow(workLabel, true, state === "transcribing", eta)
-            : listeningRow(false, true, true)}
+      <div className="ov-pill-row">
+        <div
+          className={`scard compact ${working && isVisible ? "cworking" : ""} ${noticeClass}`}
+          style={shownNotice ? { width: noticeWidth } : undefined}
+          onClick={dismissNotice}
+        >
+          {shownNotice
+            ? noticeRow
+            : working
+              ? workingRow(workLabel, true, state === "transcribing", eta)
+              : listeningRow(false, true, true, chunkProgress !== null)}
+        </div>
+        {renderChunkChip()}
       </div>
     </div>
   );

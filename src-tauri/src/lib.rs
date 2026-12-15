@@ -763,6 +763,7 @@ pub fn run(cli_args: CliArgs) {
             is_no_tray_flag_set,
             commands::cancel_operation,
             commands::set_active_transcription_copy_only,
+            commands::set_live_paste_enabled,
             commands::is_portable,
             commands::is_update_checks_locked,
             commands::get_app_dir_path,

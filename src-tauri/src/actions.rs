@@ -659,20 +659,22 @@ impl ShortcutAction for TranscribeAction {
         } else {
             None
         };
-        if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
-            tm.start_stream_with_paste(live_paste);
-        }
-        let plan_elapsed = plan_started.elapsed();
-
         // Sizing the overlay follows the same advertised capability. A model that
         // doesn't stream (or whose capability is not known yet) gets the compact
-        // pill instead of an oversized transparent live window.
+        // pill instead of an oversized transparent live window. Show it before
+        // starting the stream worker so `"show-overlay"` resets overlay state
+        // before `ChunkedDecode` emits its initial `"chunk-progress"` event.
         let overlay_started = Instant::now();
         match settings.overlay_style {
             OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
             OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
         }
+        let overlay_elapsed = overlay_started.elapsed();
+        if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
+            tm.start_stream_with_paste(live_paste);
+        }
+        let plan_elapsed = plan_started.elapsed();
         // Everything above runs before capture can begin, so each span here is
         // added keypress->capture latency.
         debug!(
@@ -680,7 +682,7 @@ impl ShortcutAction for TranscribeAction {
             kickoff_elapsed,
             tray_elapsed,
             plan_elapsed,
-            overlay_started.elapsed()
+            overlay_elapsed
         );
         debug!("Microphone mode - always_on: {}", is_always_on);
 

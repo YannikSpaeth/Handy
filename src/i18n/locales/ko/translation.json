@@ -985,7 +985,15 @@
     "transcribing": "텍스트로 변환 중...",
     "processing": "처리 중...",
     "loadingModel": "모델 로딩 중...",
-    "copyOnly": "Copy only, don't paste"
+    "copyOnly": "Copy only, don't paste",
+    "livePasteOn": "Live paste: ON",
+    "livePasteOff": "Live paste: OFF",
+    "chunkListening": "Chunk 1…",
+    "chunkActive": "Chunk {{active}}/{{total}}",
+    "chunksDone": "{{done}}/{{total}} chunks",
+    "chunksLeft": "(+{{count}} left)",
+    "chunkFinalizing": "Finalizing…",
+    "chunkEta": "~{{eta}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}}이(가) 단축키 1개를 차단하고 있을 수 있습니다",

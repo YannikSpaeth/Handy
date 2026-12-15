@@ -985,7 +985,15 @@
     "transcribing": "Transkribiere...",
     "processing": "Verarbeite...",
     "loadingModel": "Modell wird geladen...",
-    "copyOnly": "Nur kopieren, nicht einfügen"
+    "copyOnly": "Nur kopieren, nicht einfügen",
+    "livePasteOn": "Live-Einfügen: AN",
+    "livePasteOff": "Live-Einfügen: AUS",
+    "chunkListening": "Abschnitt 1…",
+    "chunkActive": "Abschnitt {{active}}/{{total}}",
+    "chunksDone": "{{done}}/{{total}} Abschnitte",
+    "chunksLeft": "(+{{count}} offen)",
+    "chunkFinalizing": "Wird abgeschlossen…",
+    "chunkEta": "~{{eta}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} blockiert möglicherweise 1 Tastenkürzel",

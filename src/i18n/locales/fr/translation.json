@@ -985,7 +985,15 @@
     "transcribing": "Transcription...",
     "processing": "Traitement...",
     "loadingModel": "Chargement du modèle...",
-    "copyOnly": "Copier seulement, ne pas coller"
+    "copyOnly": "Copier seulement, ne pas coller",
+    "livePasteOn": "Live paste: ON",
+    "livePasteOff": "Live paste: OFF",
+    "chunkListening": "Chunk 1…",
+    "chunkActive": "Chunk {{active}}/{{total}}",
+    "chunksDone": "{{done}}/{{total}} chunks",
+    "chunksLeft": "(+{{count}} left)",
+    "chunkFinalizing": "Finalizing…",
+    "chunkEta": "~{{eta}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} bloque peut-être 1 raccourci",
