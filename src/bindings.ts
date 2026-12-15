@@ -583,6 +583,13 @@ async cancelOperation() : Promise<void> {
 async setActiveTranscriptionCopyOnly(enabled: boolean) : Promise<boolean> {
     return await TAURI_INVOKE("set_active_transcription_copy_only", { enabled });
 },
+/**
+ * Toggle live incremental pasting of decoded chunks during the active
+ * recording. Returns the new state.
+ */
+async setLivePasteEnabled(enabled: boolean) : Promise<boolean> {
+    return await TAURI_INVOKE("set_live_paste_enabled", { enabled });
+},
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
 },

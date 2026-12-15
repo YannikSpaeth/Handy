@@ -985,7 +985,15 @@
     "transcribing": "Transcriberen...",
     "processing": "Verwerken...",
     "loadingModel": "Model laden...",
-    "copyOnly": "Copy only, don't paste"
+    "copyOnly": "Copy only, don't paste",
+    "livePasteOn": "Live paste: ON",
+    "livePasteOff": "Live paste: OFF",
+    "chunkListening": "Chunk 1…",
+    "chunkActive": "Chunk {{active}}/{{total}}",
+    "chunksDone": "{{done}}/{{total}} chunks",
+    "chunksLeft": "(+{{count}} left)",
+    "chunkFinalizing": "Finalizing…",
+    "chunkEta": "~{{eta}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} blokkeert mogelijk 1 sneltoets",

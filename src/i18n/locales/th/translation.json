@@ -985,7 +985,15 @@
     "transcribing": "กำลังถอดเสียง...",
     "processing": "กำลังประมวลผล...",
     "loadingModel": "กำลังโหลดโมเดล...",
-    "copyOnly": "Copy only, don't paste"
+    "copyOnly": "Copy only, don't paste",
+    "livePasteOn": "Live paste: ON",
+    "livePasteOff": "Live paste: OFF",
+    "chunkListening": "Chunk 1…",
+    "chunkActive": "Chunk {{active}}/{{total}}",
+    "chunksDone": "{{done}}/{{total}} chunks",
+    "chunksLeft": "(+{{count}} left)",
+    "chunkFinalizing": "Finalizing…",
+    "chunkEta": "~{{eta}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} อาจกำลังบล็อกปุ่มลัด 1 รายการ",

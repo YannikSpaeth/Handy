@@ -45,11 +45,10 @@ tauri_panel! {
 // scale (see windows_text_scale_factor), which WebView2 applies as a zoom.
 //
 // Compact overlay (Minimal / transcribing / processing): the 40h pill animates
-// width from 172 (--ov-rest-w) to 240 (--ov-work-w) and expands from center, so
-// the window must fit the widest state plus a little slack. The longest notice
-// titles need nearly all of it.
-const OVERLAY_WIDTH: f64 = 266.0;
-const OVERLAY_HEIGHT: f64 = 50.0;
+// width from 218 (--ov-rest-w) to 240 (--ov-work-w) and can sit beside the
+// separate chunk progress chip (+8px gap) with hover tooltips above/below.
+const OVERLAY_WIDTH: f64 = 460.0;
+const OVERLAY_HEIGHT: f64 = 86.0;
 
 // Actual is 394x118, just a little extra
 const OVERLAY_STREAM_WIDTH: f64 = 400.0;
@@ -665,6 +664,27 @@ pub fn show_transcribing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "transcribing");
 }
 
+/// Live chunk progress and per-chunk ETA shown in the separate overlay chip.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkProgressPayload {
+    pub total: usize,
+    pub done: usize,
+    pub active: Option<usize>,
+    pub active_eta_ms: Option<u64>,
+}
+
+/// Emits live chunk decoding progress to the recording overlay window.
+pub fn emit_chunk_progress(app_handle: &AppHandle, payload: ChunkProgressPayload) {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        let _ = handle.emit_to("recording_overlay", "chunk-progress", payload);
+    });
+}
+
 /// Tells the transcribing overlay how long the transcription is expected to
 /// take, so it can count down. Queued on the main thread behind
 /// `show-overlay`, which resets any previous estimate.
@@ -942,7 +962,7 @@ mod tests {
                 OVERLAY_HEIGHT,
                 OverlayPosition::Bottom,
             ),
-            (3641, 2025, 399, 75)
+            (3495, 1971, 690, 129)
         );
         assert_eq!(
             windows_overlay_bounds(
@@ -954,7 +974,7 @@ mod tests {
                 OVERLAY_HEIGHT,
                 OverlayPosition::Top,
             ),
-            (3641, 6, 399, 75)
+            (3495, 6, 690, 129)
         );
     }
 

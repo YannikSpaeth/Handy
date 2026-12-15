@@ -9,14 +9,14 @@ use log::{info, warn};
 use tauri::AppHandle;
 use transcribe_cpp::Transcript;
 
-use super::{clean_chunk_text, eta, RunSetup, TranscriptionManager};
+use super::{clean_chunk_text, eta, join_chunks, RunSetup, TranscriptionManager};
 use crate::audio_toolkit::chunking::{self, ChunkConfig, Chunker};
 use crate::clipboard::{self, PasteOutcome};
 use crate::dictation_queue::{self, WindowFocus};
 use crate::engine_supervisor::{recording_cpu_threads, CancelMark, EngineError, LoadedInfo};
 use crate::language_detection::Plan;
 use crate::managers::audio::create_detector;
-use crate::overlay;
+use crate::overlay::{self, ChunkProgressPayload};
 use crate::settings::{get_settings, AppSettings, VadBackend};
 
 /// State for live incremental pasting of VAD-paused chunks while recording.
@@ -103,6 +103,8 @@ pub(super) struct ChunkedDecode<'a> {
     cancelled: Option<Arc<AtomicBool>>,
     /// True for a live recording session; false for offline batch clips.
     is_live: bool,
+    /// Total chunks queued for decoding so far (for live overlay progress).
+    total_queued: usize,
     /// The first run that failed or was cancelled; nothing more is decoded
     /// after it.
     failure: Option<EngineError>,
@@ -128,6 +130,17 @@ impl<'a> ChunkedDecode<'a> {
         } else {
             ChunkConfig::default()
         };
+        if is_live {
+            overlay::emit_chunk_progress(
+                &tm.app_handle,
+                ChunkProgressPayload {
+                    total: 0,
+                    done: 0,
+                    active: None,
+                    active_eta_ms: None,
+                },
+            );
+        }
         Self {
             tm,
             mark,
@@ -143,6 +156,7 @@ impl<'a> ChunkedDecode<'a> {
             live_paste,
             cancelled,
             is_live,
+            total_queued: 0,
             failure: None,
         }
     }
@@ -255,6 +269,12 @@ impl<'a> ChunkedDecode<'a> {
     }
 
     fn decode(&mut self, chunks: Vec<Vec<f32>>, is_final: bool) {
+        if chunks.is_empty() {
+            return;
+        }
+        if self.is_live {
+            self.total_queued += chunks.len();
+        }
         let supports_prompt = self.info.supports_context_prompt;
         for chunk in chunks {
             if self.failure.is_some() {
@@ -275,6 +295,21 @@ impl<'a> ChunkedDecode<'a> {
                 0
             };
             let audio_secs = chunk.len() as f64 / 16_000.0;
+            if self.is_live {
+                let idx = self.transcripts.len() + 1;
+                let key = eta::speed_key(&self.model_id, &self.info.backend);
+                let speeds = eta::load_speeds(&self.tm.app_handle);
+                let active_eta_ms = eta::estimate_ms(&speeds, &key, audio_secs);
+                overlay::emit_chunk_progress(
+                    &self.tm.app_handle,
+                    ChunkProgressPayload {
+                        total: self.total_queued,
+                        done: self.transcripts.len(),
+                        active: Some(idx),
+                        active_eta_ms,
+                    },
+                );
+            }
             let started = Instant::now();
             match self.tm.run_batch_with_threads(
                 self.mark,
@@ -287,9 +322,18 @@ impl<'a> ChunkedDecode<'a> {
                     if let Some(ctx) = chunking::trailing_prompt_context(&transcript.text) {
                         self.prev_context = Some(ctx);
                     }
-                    let raw_text = transcript.text.clone();
-                    let raw_lang = transcript.language.clone();
                     self.transcripts.push(transcript);
+                    if self.is_live && self.transcripts.len() == self.total_queued {
+                        overlay::emit_chunk_progress(
+                            &self.tm.app_handle,
+                            ChunkProgressPayload {
+                                total: self.total_queued,
+                                done: self.transcripts.len(),
+                                active: None,
+                                active_eta_ms: None,
+                            },
+                        );
+                    }
                     // Real-time factor: audio seconds decoded per second of
                     // wall clock. Floored so a near-instant decode reports a
                     // large factor instead of infinity.
@@ -302,7 +346,7 @@ impl<'a> ChunkedDecode<'a> {
                         audio_secs / elapsed_secs
                     );
                     if !is_final && self.live_paste.is_some() {
-                        self.maybe_paste_live_chunk(raw_text, raw_lang);
+                        self.maybe_paste_live_chunk();
                     }
                 }
                 Err(e) => {
@@ -313,47 +357,68 @@ impl<'a> ChunkedDecode<'a> {
         }
     }
 
-    fn maybe_paste_live_chunk(&mut self, raw_text: String, raw_lang: Option<String>) {
-        if self.is_cancelled() {
+    fn maybe_paste_live_chunk(&mut self) {
+        if !self.tm.is_live_paste_enabled() || self.is_cancelled() {
             return;
         }
         let ChunkSetup::Ready(setup) = &self.setup else {
             return;
         };
+        let (start_idx, start_window, session_id, pasted_chunks, last_pasted_text, app) = {
+            let Some(lp) = self.live_paste.as_mut() else {
+                return;
+            };
+            if lp.focus_lost || lp.disabled {
+                return;
+            }
+            if lp.pasted_transcript_count >= self.transcripts.len() {
+                return;
+            }
+            if !crate::actions::is_session_current(lp.session_id) {
+                lp.disabled = true;
+                return;
+            }
+            (
+                lp.pasted_transcript_count,
+                lp.start_window,
+                lp.session_id,
+                lp.pasted_chunks,
+                lp.last_pasted_text.clone(),
+                lp.app.clone(),
+            )
+        };
+
+        let (raw_text, raw_lang) = join_chunks(self.transcripts[start_idx..].to_vec());
         let settings = get_settings(&self.tm.app_handle);
         let clean = clean_chunk_text(setup, raw_text, raw_lang, &settings);
         if clean.is_empty() {
             return;
         }
-        let Some(lp) = self.live_paste.as_mut() else {
-            return;
-        };
-        if lp.focus_lost || lp.disabled {
-            return;
-        }
-        if !crate::actions::is_session_current(lp.session_id) {
-            lp.disabled = true;
-            return;
-        }
+
         let current_window = dictation_queue::foreground_window();
-        if !dictation_queue::should_auto_paste(false, false, lp.start_window, current_window) {
+        if !dictation_queue::should_auto_paste(false, false, start_window, current_window) {
             info!(
                 "Live paste paused: foreground window changed (start: {:?}, now: {:?})",
-                lp.start_window, current_window
+                start_window, current_window
             );
-            lp.focus_lost = true;
+            if let Some(lp) = self.live_paste.as_mut() {
+                lp.focus_lost = true;
+            }
             return;
         }
-        let to_paste = if lp.pasted_chunks > 0 {
-            let sep = chunking::join_separator(&lp.last_pasted_text, &clean);
+        if !crate::actions::is_session_current(session_id)
+            || self.is_cancelled()
+            || !self.tm.is_live_paste_enabled()
+        {
+            return;
+        }
+
+        let to_paste = if pasted_chunks > 0 {
+            let sep = chunking::join_separator(&last_pasted_text, &clean);
             format!("{sep}{clean}")
         } else {
             clean.clone()
         };
-        let app = lp.app.clone();
-        if self.is_cancelled() {
-            return;
-        }
         let paste_result = clipboard::paste_chunk(to_paste, app);
         let Some(lp) = self.live_paste.as_mut() else {
             return;

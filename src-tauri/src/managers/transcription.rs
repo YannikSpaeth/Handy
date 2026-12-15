@@ -285,6 +285,9 @@ pub struct TranscriptionManager {
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
+    /// Whether live incremental pasting of decoded chunks is enabled for the
+    /// active recording session. Reset to `true` on every new live session.
+    live_paste_enabled: Arc<AtomicBool>,
 }
 
 impl TranscriptionManager {
@@ -306,6 +309,7 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
+            live_paste_enabled: Arc::new(AtomicBool::new(true)),
         };
 
         // Start the idle watcher
@@ -827,6 +831,19 @@ impl TranscriptionManager {
         self.engine.set_recording_priority(active);
     }
 
+    /// Enable or disable live incremental pasting of chunks during the active
+    /// recording. Held chunks are pasted when re-enabled or at stop.
+    pub fn set_live_paste_enabled(&self, enabled: bool) -> bool {
+        self.live_paste_enabled.store(enabled, Ordering::Release);
+        enabled
+    }
+
+    /// Whether live incremental pasting is currently enabled for the active
+    /// recording.
+    pub fn is_live_paste_enabled(&self) -> bool {
+        self.live_paste_enabled.load(Ordering::Acquire)
+    }
+
     /// Begin a recording's live decode on the held engine's session. Audio
     /// frames pushed via [`StreamRouter::feed`] (captured directly by the
     /// audio recorder) are streamed, with preview text emitted to the overlay
@@ -861,6 +878,7 @@ impl TranscriptionManager {
         }
         let (rx, cancelled) = self.router.open();
         self.stream_active.store(false, Ordering::Release);
+        self.live_paste_enabled.store(true, Ordering::Release);
 
         let manager = self.clone();
         thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id, live_paste));
